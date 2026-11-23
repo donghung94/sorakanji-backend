@@ -45,6 +45,22 @@ function expectedPrice(pkg, createdAtMs) {
   return null;
 }
 
+/* ---------------------------------------------------------------------------
+ * TOKUTEI — app luyện đề dùng CHUNG project Firebase + CHUNG tài khoản
+ * VietinBank/SePay với SoraKanji. Tokutei chỉ bán 1 gói Trọn đời, giá cố
+ * định 499.000đ (không đợt giảm giá). Đơn nằm ở collection tk_orders,
+ * mã đơn "TK" + 8 ký tự — xem activateTkOrder trong functions/index.js.
+ * ------------------------------------------------------------------------- */
+const TK_PRICE = { lifetime: 499000 };
+
+/**
+ * Số tiền đúng (VND) của gói Tokutei `pkg`. Trả null nếu pkg không hợp lệ
+ * (caller đã kiểm package trước khi gọi).
+ */
+function expectedTkPrice(pkg) {
+  return pkg === 'lifetime' ? TK_PRICE.lifetime : null;
+}
+
 /**
  * Parse createdAt về millis. Chấp nhận:
  *   - Firestore Timestamp (có toMillis())
@@ -78,4 +94,4 @@ function toMillis(ts) {
   return null;
 }
 
-module.exports = { expectedPrice, toMillis, YEAR_PRICE_CHANGE_MS, SALE_END_MS };
+module.exports = { expectedPrice, expectedTkPrice, TK_PRICE, toMillis, YEAR_PRICE_CHANGE_MS, SALE_END_MS };

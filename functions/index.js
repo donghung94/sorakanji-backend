@@ -51,7 +51,7 @@ const { defineSecret } = require('firebase-functions/params');
 const { buildLesson, buildLessonFree, InputError } = require('./src/pipeline');
 const { VideoIdError } = require('./src/videoId');
 const { CaptionError } = require('./src/captions');
-const { expectedPrice, toMillis } = require('./src/pricing');
+const { expectedPrice, expectedTkPrice, toMillis } = require('./src/pricing');
 
 // Gemini API key (Secret Manager) — powers the Gemini transcription fallback
 // in src/gemini.js. Set with: firebase functions:secrets:set GEMINI_API_KEY
@@ -224,6 +224,71 @@ async function activateOrder(db, { code, amount, ref, date, extra }) {
 }
 
 // ---------------------------------------------------------------------------
+// TOKUTEI order activation — nhánh song song của activateOrder cho app
+// Tokutei (dùng chung project + chung tài khoản VietinBank/SePay).
+//
+// Đơn nằm ở tk_orders/{code}, mã "TK" + 8 [A-Z0-9] (tiền tố TK phân biệt
+// với đơn "SK" của Sora trong cùng nội dung chuyển khoản "SEVQR <code>").
+// Tokutei chỉ có 1 gói 'lifetime' 499.000đ (src/pricing.js expectedTkPrice).
+//
+// HỢP ĐỒNG PREMIUM DÙNG CHUNG WEB + APP (giống hệt phía client premium.html):
+// Premium của Tokutei CHỈ nằm ở users/{uid}: isPremium + premiumUntil.
+// Kích hoạt = ghi { isPremium: true, premiumUntil: null } (trọn đời) lên
+// đúng hồ sơ đó — bản web và bản app (Capacitor) đều đọc hồ sơ này nên tự
+// đồng bộ. Giao dịch IAP trong app tương lai cũng phải ghi đúng 2 trường
+// này qua backend; không tạo trạng thái Premium riêng cho native.
+//
+// Cùng tính chất như activateOrder: 1 transaction, idempotent
+// ('already_paid'), kiểm amount khớp số tiền thật + khớp bảng giá (B-1).
+// Outcomes: 'activated' | 'already_paid' | 'order_not_found' |
+//   'amount_mismatch' | 'invalid_amount' | 'invalid_state' | 'user_not_found'
+// ---------------------------------------------------------------------------
+async function activateTkOrder(db, { code, amount, ref, date, extra }) {
+  const orderRef = db.collection('tk_orders').doc(code);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) return { outcome: 'order_not_found' };
+    const order = snap.data();
+
+    if (order.status === 'paid') {
+      return { outcome: 'already_paid', uid: order.uid, plan: order.package };
+    }
+    if (order.status !== 'pending') {
+      return { outcome: 'invalid_state' };
+    }
+    if (order.amount !== amount) {
+      return { outcome: 'amount_mismatch' };
+    }
+    if (order.package !== 'lifetime') {
+      return { outcome: 'invalid_state' };
+    }
+    if (typeof order.uid !== 'string' || !order.uid) {
+      return { outcome: 'invalid_state' };
+    }
+    // B-1 (bản Tokutei): amount phải khớp giá Trọn đời cố định.
+    if (order.amount !== expectedTkPrice(order.package)) {
+      return { outcome: 'invalid_amount' };
+    }
+
+    const userRef = db.collection('users').doc(order.uid);
+    const userSnap = await tx.get(userRef);
+    if (!userSnap.exists) return { outcome: 'user_not_found' };
+
+    tx.update(orderRef, {
+      status: 'paid',
+      paidAt: admin.firestore.FieldValue.serverTimestamp(),
+      ref: ref ?? null,
+      transferDate: date ?? null,
+      ...(extra || {}),
+    });
+    // Trọn đời -> premiumUntil: null (app hiểu null/không có = không hết hạn).
+    tx.update(userRef, { isPremium: true, premiumUntil: null });
+
+    return { outcome: 'activated', uid: order.uid, plan: order.package };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // activatePremium (gen 2, onRequest) — manual bank-transfer activation.
 //
 // The email-watch cron confirms a transfer in the MB Bank notification mail,
@@ -296,7 +361,12 @@ exports.activatePremium = onRequest(
     const db = admin.firestore();
 
     try {
-      const result = await activateOrder(db, { code, amount, ref, date });
+      // Mã TK... = đơn Tokutei (tk_orders) -> nhánh Tokutei; còn lại là đơn
+      // Sora (sk_orders) như cũ. Outcome 'user_not_found' của nhánh TK rơi
+      // xuống invalid_state (400) — chấp nhận được cho endpoint thủ công này.
+      const result = /^TK[A-Z0-9]{8}$/.test(code)
+        ? await activateTkOrder(db, { code, amount, ref, date })
+        : await activateOrder(db, { code, amount, ref, date });
 
       if (result.outcome === 'activated') {
         // eslint-disable-next-line no-console
@@ -361,9 +431,13 @@ exports.activatePremium = onRequest(
 // Order code: "SK" + 8 [A-Z0-9], found in `content` (e.g. "SEVQR SKM5DED3HR"
 // for VietinBank, whose memos must start with SEVQR) or in SePay's `code`
 // field when a payment-code structure is configured in SePay.
+// Tokutei orders share this webhook: code "TK" + 8 [A-Z0-9] in the same
+// "SEVQR <code>" memo routes to activateTkOrder (tk_orders -> users/{uid}).
 // Deploy: firebase deploy --only functions:sepayWebhook
 // ---------------------------------------------------------------------------
 const ORDER_CODE_RE = /SK[A-Z0-9]{8}/;
+// Đơn Tokutei: "TK" + 8 [A-Z0-9] trong cùng memo "SEVQR <code>" (tk_orders).
+const TK_ORDER_CODE_RE = /TK[A-Z0-9]{8}/;
 
 exports.sepayWebhook = onRequest(
   {
@@ -421,13 +495,20 @@ exports.sepayWebhook = onRequest(
     }
 
     // Order code: prefer SePay's extracted `code`, fall back to scanning
-    // the raw memo (covers "SEVQR SK..." VietinBank memos).
+    // the raw memo (covers "SEVQR SK..." VietinBank memos). Thử mã SK
+    // (Sora) trước, rồi mã TK (Tokutei) — hai hệ mã không bao giờ trùng.
     let code = '';
-    const fromCode = typeof body.code === 'string' ? body.code.match(ORDER_CODE_RE) : null;
-    const fromContent =
-      !fromCode && typeof body.content === 'string' ? body.content.match(ORDER_CODE_RE) : null;
-    if (fromCode) code = fromCode[0];
-    else if (fromContent) code = fromContent[0];
+    let isTk = false;
+    const scanCode = (s) => {
+      if (typeof s !== 'string') return null;
+      const sk = s.match(ORDER_CODE_RE);
+      if (sk) return { code: sk[0], tk: false };
+      const tk = s.match(TK_ORDER_CODE_RE);
+      if (tk) return { code: tk[0], tk: true };
+      return null;
+    };
+    const found = scanCode(body.code) || scanCode(body.content);
+    if (found) { code = found.code; isTk = found.tk; }
     if (!code) {
       // eslint-disable-next-line no-console
       console.log('[sepayWebhook] no order code in memo', { ...logBase, content: body.content ?? null });
@@ -445,7 +526,9 @@ exports.sepayWebhook = onRequest(
     };
 
     try {
-      const result = await activateOrder(admin.firestore(), { code, amount, ref, date, extra });
+      const result = isTk
+        ? await activateTkOrder(admin.firestore(), { code, amount, ref, date, extra })
+        : await activateOrder(admin.firestore(), { code, amount, ref, date, extra });
       if (result.outcome === 'activated') {
         // eslint-disable-next-line no-console
         console.log('[sepayWebhook] activated', { ...logBase, code, uid: result.uid, plan: result.plan });
