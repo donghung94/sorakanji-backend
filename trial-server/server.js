@@ -52,6 +52,53 @@ function createApp(buildLesson) {
 
   app.get('/health', (req, res) => res.json({ ok: true }));
 
+  // GET /tk-video/:id — stream proxy for the Tokutei explanation videos.
+  // The files live on Google Drive (link-shared). Drive's direct-download
+  // endpoint serves them with `Content-Disposition: attachment`, which
+  // iOS/WKWebView refuses to play inside a <video> tag (crossed-out play
+  // icon). This proxy re-serves the same bytes inline: it forwards the
+  // client's Range header (iOS requires byte-range support) and passes
+  // back status / Content-Range / Content-Length with no attachment
+  // disposition.
+  app.get('/tk-video/:id', async (req, res) => {
+    const id = req.params.id;
+    if (!/^[A-Za-z0-9_-]{20,}$/.test(id)) return res.status(400).send('bad id');
+    const url = 'https://drive.usercontent.google.com/download?id=' +
+      encodeURIComponent(id) + '&export=download&confirm=t';
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    let up;
+    try {
+      up = await fetch(url, { headers, redirect: 'follow' });
+    } catch (e) {
+      return res.status(502).send('upstream unreachable');
+    }
+    if (up.status !== 200 && up.status !== 206) {
+      return res.status(502).send('upstream status ' + up.status);
+    }
+    res.status(up.status);
+    res.set('Content-Type', up.headers.get('content-type') || 'video/mp4');
+    const len = up.headers.get('content-length');
+    if (len) res.set('Content-Length', len);
+    const cr = up.headers.get('content-range');
+    if (cr) res.set('Content-Range', cr);
+    res.set('Accept-Ranges', 'bytes');
+    res.set('Cache-Control', 'public, max-age=86400');
+    if (!up.body) return res.end();
+    const reader = up.body.getReader();
+    req.on('close', () => { reader.cancel().catch(() => {}); });
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!res.write(value)) await new Promise(r => res.once('drain', r));
+      }
+      res.end();
+    } catch (e) {
+      res.end();
+    }
+  });
+
   app.post('/makeLesson', async (req, res) => {
     const input = req.body && typeof req.body === 'object' ? req.body : {};
     try {
