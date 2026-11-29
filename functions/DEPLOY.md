@@ -198,3 +198,39 @@ just a function-name change (same lesson JSON schema).
 | `NO_CAPTIONS` | The video genuinely has no Japanese captions. Whisper (phase 2) is not built — see README. |
 | Free path returns `translationStatus: "unavailable"` + "Google đang chặn dịch tự động" | Free translate endpoint is rate-limiting (HTTP 429) from Functions IPs right now. Retry in a few minutes; the lesson still has jp + furigana. If it persists, the free path is unusable for now — use the paid path or the local tool. |
 | Free path fails at caption fetch (`FETCH_FAILED` / `unavailable`) on Spark | Spark egress may not allow `youtube.com`. See "Đường FREE" check 2 — the free path cannot run on Spark in that case; use Blaze (paid path) or the local tool. |
+
+---
+
+## verifyApplePurchase — Tokutei iOS IAP verification (added 2026-11-29)
+
+Gen-2 callable function used ONLY by the Tokutei Kensetsu iOS app: the app
+buys the lifetime Premium via StoreKit, sends the `transactionId` here, and
+this function verifies it with Apple (App Store Server API, JWS checked
+against the pinned Apple Root CA - G3) before writing
+`users/{uid}: { isPremium: true, premiumUntil: null }` — the same Premium
+contract as the VietQR/SePay path. Code: `functions/index.js`
+(`exports.verifyApplePurchase`) + `functions/src/apple-iap.js`.
+
+### 👤 Owner steps (one time)
+
+1. Set the three secrets (same App Store Connect API key "GitHub Actions CI"
+   that the iOS build pipeline uses; the `.p8` file is the one already
+   secured for the build — paste its contents, never commit it):
+
+   ```bash
+   firebase functions:secrets:set APPLE_KEY_ID
+   firebase functions:secrets:set APPLE_ISSUER_ID
+   firebase functions:secrets:set APPLE_PRIVATE_KEY
+   ```
+
+2. Deploy (Blaze plan required — project already upgraded):
+
+   ```bash
+   cd functions
+   firebase deploy --only functions:verifyApplePurchase
+   ```
+
+Until these steps are done, the function is not live: in-app purchases will
+complete at Apple but Premium activation will fail with a friendly error in
+the app (the transaction stays unfinished in StoreKit and is retried
+automatically on the next app launch, so no purchase is lost).

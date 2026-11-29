@@ -52,6 +52,7 @@ const { buildLesson, buildLessonFree, InputError } = require('./src/pipeline');
 const { VideoIdError } = require('./src/videoId');
 const { CaptionError } = require('./src/captions');
 const { expectedPrice, expectedTkPrice, toMillis } = require('./src/pricing');
+const { verifyPremiumTransaction, PREMIUM_PRODUCT_ID } = require('./src/apple-iap');
 
 // Gemini API key (Secret Manager) — powers the Gemini transcription fallback
 // in src/gemini.js. Set with: firebase functions:secrets:set GEMINI_API_KEY
@@ -72,6 +73,17 @@ const payActivationSecret = defineSecret('PAY_ACTIVATION_SECRET');
 // the owner can paste it into the SePay dashboard webhook config.
 // NEVER log this value.
 const sepayWebhookKey = defineSecret('SEPAY_WEBHOOK_KEY');
+
+// App Store Connect API key material (Secret Manager) — dùng để ký JWT gọi
+// App Store Server API trong verifyApplePurchase (Tokutei IAP). Cùng khóa
+// "GitHub Actions CI" với pipeline build iOS. Set bằng:
+//   firebase functions:secrets:set APPLE_KEY_ID
+//   firebase functions:secrets:set APPLE_ISSUER_ID
+//   firebase functions:secrets:set APPLE_PRIVATE_KEY   (nội dung file .p8)
+// NEVER log these values.
+const appleKeyId = defineSecret('APPLE_KEY_ID');
+const appleIssuerId = defineSecret('APPLE_ISSUER_ID');
+const applePrivateKey = defineSecret('APPLE_PRIVATE_KEY');
 
 admin.initializeApp();
 
@@ -600,5 +612,101 @@ exports.logVisit = onRequest(
       console.error('[logVisit] error', err);
       res.status(200).json({ ok: false });
     }
+  }
+);
+
+// ---------------------------------------------------------------------------
+// verifyApplePurchase (gen 2, onCall) — kiểm chứng giao dịch Apple IAP của
+// app Tokutei iOS rồi kích hoạt Premium.
+//
+// Client (premium.html trong app bọc Capacitor) mua gói Trọn đời qua
+// StoreKit, nhận transactionId, rồi gọi function này kèm Firebase Auth
+// (callable tự gắn ID token). Client KHÔNG tự ghi Premium được (rules cấm
+// ghi isPremium) — function này là đường ghi duy nhất cho IAP:
+//
+//   1. Xác thực người gọi (request.auth).
+//   2. Kiểm chứng giao dịch với Apple qua App Store Server API
+//      (src/apple-iap.js: JWT bằng khóa ASC + kiểm chứng JWS neo vào
+//      Apple Root CA - G3 + đúng bundleId/productId, chưa bị thu hồi).
+//   3. Trong 1 transaction Firestore: ghi biên lai apple_purchases/{txId}
+//      (chống dùng lại 1 giao dịch cho tài khoản khác) + ghi
+//      users/{uid}: { isPremium: true, premiumUntil: null } — ĐÚNG hợp
+//      đồng Premium dùng chung với nhánh VietQR (activateTkOrder).
+//
+// Idempotent: gọi lại cùng giao dịch + cùng tài khoản -> 'already_recorded',
+// không lỗi. Deploy: firebase deploy --only functions:verifyApplePurchase
+// (cần set 3 secrets APPLE_* trước — xem khối defineSecret ở đầu file).
+// ---------------------------------------------------------------------------
+exports.verifyApplePurchase = onCall(
+  {
+    region: 'asia-northeast1',
+    memory: '256MiB',
+    timeoutSeconds: 60,
+    minInstances: 0,
+    maxInstances: 10,
+    secrets: [appleKeyId, appleIssuerId, applePrivateKey],
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError('unauthenticated', 'Cần đăng nhập để xác thực giao dịch.');
+    }
+    const transactionId = String((request.data || {}).transactionId || '');
+    if (!/^\d{5,}$/.test(transactionId)) {
+      throw new HttpsError('invalid-argument', 'transactionId không hợp lệ.');
+    }
+
+    let tx;
+    try {
+      tx = await verifyPremiumTransaction({
+        transactionId,
+        secrets: {
+          keyId: appleKeyId.value(),
+          issuerId: appleIssuerId.value(),
+          privateKeyPem: applePrivateKey.value(),
+        },
+      });
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('[verifyApplePurchase] apple verify failed', err);
+      throw new HttpsError('unavailable', 'Chưa xác thực được giao dịch với Apple — thử lại sau ít phút.');
+    }
+    if (!tx) {
+      throw new HttpsError('not-found', 'Không tìm thấy giao dịch này ở Apple.');
+    }
+
+    const db = admin.firestore();
+    const uid = request.auth.uid;
+    const purchaseRef = db.collection('apple_purchases').doc(tx.transactionId);
+    const userRef = db.collection('users').doc(uid);
+    const outcome = await db.runTransaction(async (t) => {
+      const purchaseSnap = await t.get(purchaseRef);
+      if (purchaseSnap.exists) {
+        return purchaseSnap.data().uid === uid ? 'already_recorded' : 'other_account';
+      }
+      const userSnap = await t.get(userRef);
+      if (!userSnap.exists) return 'user_not_found';
+      t.set(purchaseRef, {
+        uid,
+        productId: PREMIUM_PRODUCT_ID,
+        originalTransactionId: tx.originalTransactionId,
+        environment: tx.environment,
+        purchaseDate: tx.purchaseDate,
+        verifiedAt: admin.firestore.FieldValue.serverTimestamp(),
+        source: 'iap',
+      });
+      // Trọn đời -> premiumUntil: null (giống hệt nhánh VietQR).
+      t.update(userRef, { isPremium: true, premiumUntil: null });
+      return 'activated';
+    });
+
+    if (outcome === 'other_account') {
+      throw new HttpsError('permission-denied', 'Giao dịch này đã gắn với một tài khoản khác.');
+    }
+    if (outcome === 'user_not_found') {
+      throw new HttpsError('not-found', 'Không tìm thấy hồ sơ tài khoản của bạn.');
+    }
+    // eslint-disable-next-line no-console
+    console.log('[verifyApplePurchase]', { outcome, uid, transactionId: tx.transactionId });
+    return { ok: true, outcome };
   }
 );
