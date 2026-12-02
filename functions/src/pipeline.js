@@ -218,7 +218,9 @@ async function buildWithCache(input, buildFn) {
   }
   const lesson = await buildFn(videoId);
   if (lesson && lesson.meta && lesson.meta.translationStatus === 'ok') {
-    await putCachedLesson(videoId, lesson);
+    // M-17: record who paid the quota for this build (uid threaded from
+    // the callable; undefined in local tests / direct calls).
+    await putCachedLesson(videoId, lesson, input && input.createdBy);
   }
   return lesson;
 }

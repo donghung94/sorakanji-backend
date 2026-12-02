@@ -7,11 +7,15 @@
  * đơn tự khai giá rẻ — vd Lifetime 1.000đ — không được kích hoạt Premium).
  *
  * Lịch sử giá (VND):
+ *   Tháng     : 59.000đ trong đợt giảm giá (mới từ 2026-11-26),
+ *              69.000đ sau khi hết giảm giá.
  *   Năm      : 499.000đ trước 2026-11-19T12:52:00Z,
  *              360.000đ trong đợt giảm giá,
- *              799.000đ sau khi hết giảm giá.
+ *              449.000đ sau khi hết giảm giá (đổi 23/11/2026, trước đó 799.000đ).
  *   Trọn đời : 999.000đ trong đợt giảm giá (chưa từng đổi giá trước đó),
- *              2.499.000đ sau khi hết giảm giá.
+ *              1.199.000đ sau khi hết giảm giá (đổi 23/11/2026, trước đó 2.499.000đ).
+ * Giá bán trong đợt giảm giá KHÔNG đổi ở đợt 23/11/2026 — chỉ giá gốc
+ * (afterSale) đổi, nên đơn tạo trong đợt giảm không bị ảnh hưởng.
  */
 
 // Mốc đổi giá Năm 499.000đ -> 360.000đ (bắt đầu đợt giảm giá).
@@ -22,17 +26,22 @@ const YEAR_PRICE_CHANGE_MS = Date.parse('2026-11-19T12:52:00Z');
 const SALE_END_MS = Date.parse('2026-12-06T16:59:59Z');
 
 const PRICE = {
-  year: { beforeChange: 499000, sale: 360000, afterSale: 799000 },
-  lifetime: { sale: 999000, afterSale: 2499000 },
+  month: { sale: 59000, afterSale: 69000 },
+  year: { beforeChange: 499000, sale: 360000, afterSale: 449000 },
+  lifetime: { sale: 999000, afterSale: 1199000 },
 };
 
 /**
  * Số tiền đúng (VND) của gói `pkg` tại thời điểm `createdAtMs` (millis).
  * Mốc cắt dùng so sánh `<` nghiêm ngặt: đúng tại mốc thì thuộc mức giá mới.
- * Trả null nếu pkg không phải 'year'/'lifetime' (caller đã kiểm package
+ * Trả null nếu pkg không phải 'month'/'year'/'lifetime' (caller đã kiểm package
  * trước khi gọi hàm này).
  */
 function expectedPrice(pkg, createdAtMs) {
+  if (pkg === 'month') {
+    if (createdAtMs < SALE_END_MS) return PRICE.month.sale;
+    return PRICE.month.afterSale;
+  }
   if (pkg === 'year') {
     if (createdAtMs < YEAR_PRICE_CHANGE_MS) return PRICE.year.beforeChange;
     if (createdAtMs < SALE_END_MS) return PRICE.year.sale;
@@ -43,22 +52,6 @@ function expectedPrice(pkg, createdAtMs) {
     return PRICE.lifetime.afterSale;
   }
   return null;
-}
-
-/* ---------------------------------------------------------------------------
- * TOKUTEI — app luyện đề dùng CHUNG project Firebase + CHUNG tài khoản
- * VietinBank/SePay với SoraKanji. Tokutei chỉ bán 1 gói Trọn đời, giá cố
- * định 499.000đ (không đợt giảm giá). Đơn nằm ở collection tk_orders,
- * mã đơn "TK" + 8 ký tự — xem activateTkOrder trong functions/index.js.
- * ------------------------------------------------------------------------- */
-const TK_PRICE = { lifetime: 499000 };
-
-/**
- * Số tiền đúng (VND) của gói Tokutei `pkg`. Trả null nếu pkg không hợp lệ
- * (caller đã kiểm package trước khi gọi).
- */
-function expectedTkPrice(pkg) {
-  return pkg === 'lifetime' ? TK_PRICE.lifetime : null;
 }
 
 /**
@@ -94,4 +87,22 @@ function toMillis(ts) {
   return null;
 }
 
-module.exports = { expectedPrice, expectedTkPrice, TK_PRICE, toMillis, YEAR_PRICE_CHANGE_MS, SALE_END_MS };
+/* ---------------------------------------------------------------------------
+ * TOKUTEI — app luyện đề dùng CHUNG project Firebase + CHUNG tài khoản
+ * VietinBank/SePay với SoraKanji (gộp vào production 2026-12-02). Tokutei
+ * chỉ bán 1 gói Trọn đời, giá cố định 499.000đ (không đợt giảm giá). Đơn
+ * nằm ở collection tk_orders, mã đơn "TK" + 8 ký tự — xem activateTkOrder
+ * trong index.js.
+ * ------------------------------------------------------------------------- */
+const TK_PRICE = { lifetime: 499000 };
+
+/**
+ * Số tiền đúng (VND) của gói Tokutei `pkg`. Trả null nếu pkg không hợp lệ
+ * (caller đã kiểm package trước khi gọi).
+ */
+function expectedTkPrice(pkg) {
+  if (pkg === 'lifetime') return TK_PRICE.lifetime;
+  return null;
+}
+
+module.exports = { expectedPrice, expectedTkPrice, toMillis, YEAR_PRICE_CHANGE_MS, SALE_END_MS };

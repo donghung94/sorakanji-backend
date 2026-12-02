@@ -10,6 +10,8 @@
  * Design:
  * - Collection `sv_lessons` (new; Tokutei collections are never touched).
  * - Doc ID = YouTube videoId. Doc = { version, lesson, cachedAt, ... }.
+ *   Since the M-17 fix, fresh builds also store `createdBy` (uid that paid
+ *   the quota) — audit trail only; gating uses sk_video_quotas.
  * - Read-through: buildLesson/buildLessonFree check the cache first.
  * - Write-through: a freshly built lesson is stored (only when the
  *   translation completed — a vi-less lesson must not poison the cache).
@@ -55,7 +57,7 @@ async function getCachedLesson(videoId) {
   }
 }
 
-async function putCachedLesson(videoId, lesson) {
+async function putCachedLesson(videoId, lesson, createdBy) {
   try {
     const json = JSON.stringify(lesson);
     if (Buffer.byteLength(json, 'utf8') > MAX_CACHE_BYTES) {
@@ -72,6 +74,9 @@ async function putCachedLesson(videoId, lesson) {
         source: lesson.source || '',
         lineCount: Array.isArray(lesson.lines) ? lesson.lines.length : 0,
         cachedAt: admin.firestore.FieldValue.serverTimestamp(),
+        // M-17: uid that paid the quota for this build (audit trail;
+        // gating itself uses sk_video_quotas, not this field).
+        ...(createdBy ? { createdBy } : {}),
         lesson: JSON.parse(json),
       });
     return true;

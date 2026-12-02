@@ -39,6 +39,11 @@
 const { CaptionError } = require('./captions');
 
 // Proven working first; the -latest alias and 3.8-flash are fallbacks.
+// m-44 (2026-11-21): 'gemini-3.8-flash' VERIFIED against published model
+// lists — real stable model, released 2026-09-02, "Google's most
+// intelligent Flash model" (chatbotdaily.com/gemini-3, updated 2026-11-01;
+// datastudios.org model list, updated 2026-11-17; llmlineage.com release
+// history). Kept in the list; no change needed.
 const GEMINI_MODELS = ['gemini-3-flash-preview', 'gemini-flash-latest', 'gemini-3.8-flash'];
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PER_ATTEMPT_TIMEOUT_MS = 180000;
