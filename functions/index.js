@@ -88,6 +88,13 @@ const payActivationSecret = defineSecret('PAY_ACTIVATION_SECRET');
 // NEVER log this value.
 const sepayWebhookKey = defineSecret('SEPAY_WEBHOOK_KEY');
 
+// App Store Connect API private key (Secret Manager) — used ONLY by the
+// Tokutei verifyApplePurchase callable to mint App Store Server API JWTs
+// (key ID 79GG7FGR7A). Set with:
+//   firebase functions:secrets:set APPLE_API_PRIVATE_KEY
+// NEVER log this value.
+const appleApiPrivateKey = defineSecret('APPLE_API_PRIVATE_KEY');
+
 admin.initializeApp();
 
 /** Shared error mapping: pipeline errors -> callable HttpsError (both gens). */
@@ -2374,6 +2381,233 @@ exports.onAdminChatMessage = onDocumentCreated(
     minInstances: 0,
   },
   onAdminChatMessageHandler
+);
+
+// ---------------------------------------------------------------------------
+// verifyApplePurchase (gen 2, onCall) — Tokutei Gino IAP verification.
+//
+// The Tokutei iOS app (bundle com.donghung.tokuteikensetsu) uses
+// cordova-plugin-purchase and sends ONLY a StoreKit transactionId:
+//   call { transactionId: "<digits>" }  ->  { ok: true } on success.
+// This is a DIFFERENT contract from Sora's appleVerifyPurchase above (which
+// takes a client-supplied JWS): here the server fetches the signed
+// transaction itself from Apple's App Store Server API
+// (GET /inApps/v1/transactions/{id}), verifies the returned JWS with the
+// App Store Server Library, and only then grants Premium.
+//
+// App Store Server API auth: ES256 JWT minted from the App Store Connect
+// API key (kid 79GG7FGR7A, iss 730f5dca-...); the .p8 private key lives in
+// Secret Manager (APPLE_API_PRIVATE_KEY) and is NEVER logged. Production
+// host is tried first, sandbox second (TestFlight / App Review purchases
+// are sandbox transactions; until the app is released the production host
+// may not serve them). SANDBOX TRANSACTIONS DO GRANT for Tokutei — that is
+// the whole point of this handler (reviewers buy in sandbox); the serving
+// environment is recorded on the dedupe doc for audit.
+//
+// Grant contract (Tokutei, mirrors activateTkOrder): users/{uid} merge
+// { isPremium: true, premiumUntil: null } (lifetime). Dedupe / first-
+// verifier-wins via tk_iap_txns/{transactionId}: a replay by the SAME uid
+// returns { ok: true, replay: true }; a transaction already claimed by a
+// DIFFERENT uid returns { ok: false, wrongAccount: true } (no grant).
+// Deploy: firebase deploy --only functions:verifyApplePurchase
+// ---------------------------------------------------------------------------
+const TK_IAP_BUNDLE_ID = 'com.donghung.tokuteikensetsu';
+const TK_IAP_PRODUCT_ID = 'com.donghung.tokuteikensetsu.premium.lifetime';
+const TK_IAP_APP_APPLE_ID = 6838739442;
+const TK_ASC_KEY_ID = '79GG7FGR7A';
+const TK_ASC_ISSUER_ID = '730f5dca-fe12-49ac-b23c-d2da32c3dbf3';
+const TK_IAP_TXNS_COLLECTION = 'tk_iap_txns';
+
+let _tkAppleJwt = null; // cached App Store Server API JWT (module scope)
+let _tkAppleJwtExp = 0; // seconds since epoch
+
+function tkBase64Url(buf) {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+/** Mint (or reuse a cached) App Store Server API JWT for Tokutei. */
+function tkAppleServerJwt() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (_tkAppleJwt && _tkAppleJwtExp - nowSec > 60) return _tkAppleJwt;
+  const privateKey = process.env.APPLE_API_PRIVATE_KEY || '';
+  if (!privateKey) {
+    throw new HttpsError(
+      'failed-precondition',
+      'IAP chưa cấu hình xong trên máy chủ (thiếu khóa Apple). Thử lại sau.'
+    );
+  }
+  const header = { alg: 'ES256', kid: TK_ASC_KEY_ID, typ: 'JWT' };
+  const iat = nowSec;
+  const exp = iat + 1200; // 20 min (Apple allows up to 60)
+  const payload = {
+    iss: TK_ASC_ISSUER_ID,
+    iat,
+    exp,
+    aud: 'appstoreconnect-v1',
+    bid: TK_IAP_BUNDLE_ID,
+  };
+  const signingInput =
+    tkBase64Url(JSON.stringify(header)) + '.' + tkBase64Url(JSON.stringify(payload));
+  const signature = crypto.sign('sha256', Buffer.from(signingInput), {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  });
+  _tkAppleJwt = signingInput + '.' + tkBase64Url(signature);
+  _tkAppleJwtExp = exp;
+  return _tkAppleJwt;
+}
+
+/** Fetch the signed transaction from Apple. Returns
+ *  { jws, environment: 'production' | 'sandbox' } or throws HttpsError. */
+async function tkFetchSignedTransaction(transactionId) {
+  const jwt = tkAppleServerJwt();
+  const hosts = [
+    ['production', 'https://api.storekit.itunes.apple.com'],
+    ['sandbox', 'https://api.storekit-sandbox.itunes.apple.com'],
+  ];
+  let lastStatus = 0;
+  let saw404 = true;
+  for (const [environment, host] of hosts) {
+    let res;
+    try {
+      res = await fetch(`${host}/inApps/v1/transactions/${transactionId}`, {
+        headers: { Authorization: `Bearer ${jwt}` },
+      });
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error('[verifyApplePurchase] App Store Server API fetch failed', e && e.message);
+      throw new HttpsError('internal', 'Không gọi được máy chủ Apple. Thử lại sau ít phút.');
+    }
+    if (res.status === 200) {
+      const body = await res.json().catch(() => null);
+      if (body && typeof body.signedTransactionInfo === 'string' && body.signedTransactionInfo) {
+        return { jws: body.signedTransactionInfo, environment };
+      }
+      // eslint-disable-next-line no-console
+      console.error('[verifyApplePurchase] Apple 200 without signedTransactionInfo');
+      throw new HttpsError('internal', 'Máy chủ Apple trả dữ liệu lạ. Thử lại sau ít phút.');
+    }
+    lastStatus = res.status;
+    if (res.status !== 404) saw404 = false;
+    // Non-200 (404 = wrong environment, 401 = app not on that host yet):
+    // fall through and try the other environment.
+  }
+  if (saw404) {
+    throw new HttpsError('not-found', 'Không tìm thấy giao dịch này ở Apple.');
+  }
+  // eslint-disable-next-line no-console
+  console.error('[verifyApplePurchase] App Store Server API status', lastStatus);
+  throw new HttpsError('internal', 'Không lấy được giao dịch từ Apple. Thử lại sau ít phút.');
+}
+
+let _tkIapVerifiers = null; // { production, sandbox } for the Tokutei bundle
+
+function getTkIapVerifiers() {
+  if (_tkIapVerifiers) return _tkIapVerifiers;
+  const roots = [
+    fs.readFileSync(path.join(__dirname, 'certs', 'AppleRootCA-G3.cer')),
+    fs.readFileSync(path.join(__dirname, 'certs', 'AppleIncRootCertificate.cer')),
+  ];
+  _tkIapVerifiers = {
+    production: new SignedDataVerifier(
+      roots,
+      true,
+      Environment.PRODUCTION,
+      TK_IAP_BUNDLE_ID,
+      TK_IAP_APP_APPLE_ID
+    ),
+    sandbox: new SignedDataVerifier(roots, true, Environment.SANDBOX, TK_IAP_BUNDLE_ID),
+  };
+  return _tkIapVerifiers;
+}
+
+exports.verifyApplePurchase = onCall(
+  {
+    region: 'asia-northeast1',
+    memory: '256MiB',
+    timeoutSeconds: 60,
+    minInstances: 0,
+    maxInstances: 10,
+    secrets: [appleApiPrivateKey],
+  },
+  async (request) => {
+    if (!request.auth) {
+      throw new HttpsError('unauthenticated', 'Cần đăng nhập để mua Premium.');
+    }
+    const uid = request.auth.uid;
+    const data = request.data || {};
+    const transactionId = String(data.transactionId || '');
+    if (!/^\d{5,}$/.test(transactionId)) {
+      throw new HttpsError('invalid-argument', 'Thiếu mã giao dịch (transactionId).');
+    }
+
+    // 1) Fetch + verify the signed transaction with Apple.
+    const { jws, environment } = await tkFetchSignedTransaction(transactionId);
+    let payload;
+    try {
+      const verifiers = getTkIapVerifiers();
+      const verifier = environment === 'production' ? verifiers.production : verifiers.sandbox;
+      payload = await verifier.verifyAndDecodeTransaction(jws);
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.log('[verifyApplePurchase] JWS verification failed', e && e.message);
+      throw new HttpsError(
+        'failed-precondition',
+        'Không xác thực được giao dịch với Apple. Thử lại sau ít phút.'
+      );
+    }
+
+    // 2) Validate the payload against the Tokutei product.
+    if (
+      !payload ||
+      payload.bundleId !== TK_IAP_BUNDLE_ID ||
+      payload.productId !== TK_IAP_PRODUCT_ID ||
+      String(payload.transactionId) !== transactionId ||
+      payload.revocationDate
+    ) {
+      // eslint-disable-next-line no-console
+      console.log('[verifyApplePurchase] payload mismatch for transaction', transactionId);
+      throw new HttpsError('failed-precondition', 'Giao dịch không hợp lệ (sai ứng dụng hoặc sản phẩm).');
+    }
+
+    // 3) Grant, deduped, in ONE transaction (all reads before writes).
+    const db = admin.firestore();
+    const txnRef = db.collection(TK_IAP_TXNS_COLLECTION).doc(transactionId);
+    const userRef = db.collection('users').doc(uid);
+    try {
+      return await db.runTransaction(async (tx) => {
+        const txnSnap = await tx.get(txnRef);
+        const userSnap = await tx.get(userRef);
+        if (txnSnap.exists) {
+          const prev = txnSnap.data() || {};
+          if (prev.uid !== uid) return { ok: false, wrongAccount: true };
+          return { ok: true, replay: true };
+        }
+        if (!userSnap.exists) {
+          throw new HttpsError('not-found', 'Không tìm thấy tài khoản của bạn.');
+        }
+        tx.set(userRef, { isPremium: true, premiumUntil: null }, { merge: true });
+        tx.set(txnRef, {
+          uid,
+          productId: payload.productId,
+          originalTransactionId: payload.originalTransactionId || null,
+          environment: payload.environment || environment,
+          purchaseDate: payload.purchaseDate ?? null,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        return { ok: true };
+      });
+    } catch (e) {
+      if (e instanceof HttpsError) throw e;
+      // eslint-disable-next-line no-console
+      console.error('[verifyApplePurchase] grant error', e);
+      throw new HttpsError('internal', 'Lỗi máy chủ khi mở Premium. Thử lại sau ít phút.');
+    }
+  }
 );
 
 // Test hooks (M-13): gate helpers, exported for local node tests only.
