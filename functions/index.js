@@ -563,7 +563,13 @@ async function activateTkOrder(db, { code, amount, ref, date, extra }) {
       ...(extra || {}),
     });
     // Trọn đời -> premiumUntil: null (app hiểu null/không có = không hết hạn).
-    tx.update(userRef, { isPremium: true, premiumUntil: null });
+    // PREMIUM THEO NGÀNH (2026-12-06): đơn ghi industry 'tp' thì cấp Premium
+    // Thực phẩm (premiumFood); 'xd' hoặc đơn cũ không ghi industry -> Xây dựng.
+    if (order.industry === 'tp') {
+      tx.update(userRef, { premiumFood: true, premiumFoodUntil: null });
+    } else {
+      tx.update(userRef, { isPremium: true, premiumUntil: null });
+    }
 
     return { outcome: 'activated', uid: order.uid, plan: order.package };
   });
@@ -2541,6 +2547,10 @@ exports.verifyApplePurchase = onCall(
     const uid = request.auth.uid;
     const data = request.data || {};
     const transactionId = String(data.transactionId || '');
+    // PREMIUM THEO NGÀNH (2026-12-06): client gửi industry 'tp' | 'xd'
+    // (thiếu = 'xd' — bản app hiện tại chỉ có ngành Xây dựng). Một giao dịch
+    // Apple chỉ cấp Premium cho ĐÚNG một ngành.
+    const industry = data.industry === 'tp' ? 'tp' : 'xd';
     if (!/^\d{5,}$/.test(transactionId)) {
       throw new HttpsError('invalid-argument', 'Thiếu mã giao dịch (transactionId).');
     }
@@ -2585,14 +2595,20 @@ exports.verifyApplePurchase = onCall(
         if (txnSnap.exists) {
           const prev = txnSnap.data() || {};
           if (prev.uid !== uid) return { ok: false, wrongAccount: true };
+          if (prev.industry && prev.industry !== industry) return { ok: false, wrongIndustry: true };
           return { ok: true, replay: true };
         }
         if (!userSnap.exists) {
           throw new HttpsError('not-found', 'Không tìm thấy tài khoản của bạn.');
         }
-        tx.set(userRef, { isPremium: true, premiumUntil: null }, { merge: true });
+        if (industry === 'tp') {
+          tx.set(userRef, { premiumFood: true, premiumFoodUntil: null }, { merge: true });
+        } else {
+          tx.set(userRef, { isPremium: true, premiumUntil: null }, { merge: true });
+        }
         tx.set(txnRef, {
           uid,
+          industry,
           productId: payload.productId,
           originalTransactionId: payload.originalTransactionId || null,
           environment: payload.environment || environment,
