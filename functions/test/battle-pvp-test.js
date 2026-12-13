@@ -907,6 +907,13 @@ async function limitsNicknameAntiFarmIntegration() {
   const item = list.items.find((x) => x.id === openId);
   eq(item.openerName, 'Ninja Hai', 'bảng kèo hiện biệt danh người mở');
   ok(!JSON.stringify(list).includes('Tên Google'), 'bảng kèo không lộ tên Google');
+  // V24: kèo draft của chính mình trả về myActive để giao diện hiện
+  // "đang làm dở" + nút chơi tiếp; người khác không thấy draft đó.
+  const listMine = await H.listChallenges(call(O1, {}));
+  ok((listMine.myActive || []).some((x) => x.id === extra.id && x.status === 'draft'),
+    'V24: myActive chứa kèo draft của chính mình');
+  ok(!(list.myActive || []).some((x) => x.id === extra.id),
+    'V24: người khác không thấy kèo draft trong myActive');
 
   // Config đổi không deploy: nâng giới hạn cá nhân lên 4 -> O1 mở được ngay.
   db._store.set('battle_config/config', { dailyTurnLimitPerUser: 4, dailyChallengeLimitGlobal: 60 });

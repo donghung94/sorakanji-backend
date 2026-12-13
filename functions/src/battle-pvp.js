@@ -1409,8 +1409,32 @@ function createBattlePvp(deps) {
         msLeft: it.expiresAt - now,
         isMine: it.openerUid === auth.uid,
       }));
+    // V24: kèo của chính người gọi đang làm dở (draft = chưa xong 20 câu
+    // nên chưa lên bảng; claimed = đang nhận dở) để giao diện hiện rõ +
+    // nút chơi tiếp, thay vì bảng trống không giải thích.
+    const [mineOpen, mineClaimed] = await Promise.all([
+      col(db, 'battle_challenges').where('openerUid', '==', auth.uid).limit(100).get(),
+      col(db, 'battle_challenges').where('claimedByUid', '==', auth.uid).limit(100).get(),
+    ]);
+    const myDocs = [...mineOpen.docs, ...mineClaimed.docs]
+      .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+      .filter((it) => ['draft', 'open', 'claimed'].includes(it.status) && it.expiresAt > now)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 5);
+    const myNames = await resolvePublicNames(db, myDocs);
+    const myActive = myDocs.map((it) => ({
+      id: it.id,
+      status: it.status,
+      level: it.level,
+      mode: it.mode,
+      openerName: myNames.opener(it),
+      openerRealm: snapshotRealm(it.openerTuVi, it.openerRealm),
+      openerChar: it.openerChar,
+      msLeft: it.expiresAt - now,
+      isMine: it.openerUid === auth.uid,
+    }));
     const turn = await readTurnState(db, auth.uid, now);
-    return { items: out, ...turn };
+    return { items: out, myActive, ...turn };
   }
 
   // =========================================================================
