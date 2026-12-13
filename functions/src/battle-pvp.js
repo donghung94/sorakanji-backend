@@ -20,6 +20,14 @@
  * Đấu máy chấm lại phía server qua battle_machine_sessions (xem mục đấu máy
  * bên dưới).
  *
+ * MỤC 1+2+3 (2026-12-13, V22): giới hạn lượt thách đấu 3/người/ngày
+ * (mở+nhận, giờ VN) + công tắc tổng 60 kèo mới/ngày, cả hai trong
+ * battle_config/config sửa không cần deploy (client bị cấm đọc/ghi);
+ * biệt danh 3–16 ký tự duy nhất/lọc tục/đổi 1 lần 30 ngày, nhãn/bảng chỉ
+ * hiện biệt danh không bao giờ tên Google; chống cày: tài khoản <3 ngày
+ * tuổi (Firebase Auth creationTime) hoặc người thua đúng <5 câu thì người
+ * thắng không cộng tu vi thách đấu (đấu máy giữ nguyên).
+ *
  * ĐỢT 3 (bảng xếp hạng Tuần + Tổng): battleLeaderboard trả top 50 + hạng của
  * chính người chơi. Tuần từ Thứ Hai 00:00 giờ VN (weekKey); bảng tuần chỉ
  * gồm doc weekKey = tuần hiện tại, tuViWeek reset lười khi ghi hồ sơ.
@@ -55,8 +63,8 @@ const vm = require('vm');
 
 const REGION = 'asia-northeast1';
 const LEVELS = ['N5', 'N4', 'N3', 'N2', 'N1'];
-const MODES = ['vocab', 'grammar', 'particles'];
-const MODE_ALIASES = { particle: 'particles', 'tro-tu': 'particles', 'tu-vung': 'vocab', 'ngu-phap': 'grammar' };
+const MODES = ['vocab', 'kanji', 'grammar', 'particles'];
+const MODE_ALIASES = { particle: 'particles', 'tro-tu': 'particles', 'tu-vung': 'vocab', 'ngu-phap': 'grammar', 'cach-doc': 'kanji', 'hantu': 'kanji', 'han-tu': 'kanji' };
 const CHARS = ['swordsman', 'ninja', 'samurai', 'mage', 'archer', 'boxer'];
 
 const QUESTION_COUNT = 20;
@@ -72,7 +80,21 @@ const MAX_ACTIVE_PER_OPENER = 20; // chống spam tạo kèo (draft+open+claimed
 const DATA_CACHE_TTL_MS = 60 * 60 * 1000;
 const TU_VI_PER_WIN = 10; // chỉ thắng mới có tu vi
 const TU_VI_DAILY_CAP = 500; // trần/ngày, chung thách đấu + đấu máy (giờ VN)
-const PAIR_DAILY_LIMIT = 3; // cùng 1 cặp chỉ tính tu vi 3 trận/ngày
+const PAIR_DAILY_LIMIT = 3; // cùng 1 cặp chỉ tính tu vi 3 trận/ngày (giới hạn cũ, khác giới hạn lượt dưới)
+// Mục 1 (2026-12-13): giới hạn LƯỢT thách đấu/ngày — mặc định khi chưa có
+// tài liệu cấu hình battle_config/config; sửa config trên Firestore là có
+// hiệu lực ngay, không cần deploy. Client bị rules cấm đọc/ghi config.
+const DEFAULT_DAILY_TURN_LIMIT_PER_USER = 3; // mở + nhận kèo tính chung, ngày giờ VN
+const DEFAULT_DAILY_CHALLENGE_LIMIT_GLOBAL = 60; // công tắc tổng: kèo MỚI/ngày toàn hệ thống
+// Mục 2: biệt danh 3–16 ký tự, đổi tối đa 1 lần/30 ngày (server kiểm).
+const NICKNAME_MIN_LEN = 3;
+const NICKNAME_MAX_LEN = 16;
+const NICKNAME_CHANGE_COOLDOWN_MS = 30 * 24 * 3600 * 1000;
+// Mục 3: chống cày — tài khoản < 3 ngày tuổi thắng thách đấu không cộng tu
+// vi; người thua phải đúng ít nhất 5 câu thì người thắng mới được tu vi
+// (chỉ thách đấu; đấu máy giữ nguyên luật cũ).
+const ACCOUNT_MIN_AGE_MS = 3 * 24 * 3600 * 1000;
+const LOSER_MIN_CORRECT = 5;
 const MACHINE_QUESTION_BATCH = 40; // câu server cấp mỗi lần start/extend đấu máy
 const MACHINE_SESSION_TTL_MS = 60 * 60 * 1000; // phiên đấu máy sống 60 phút
 const MACHINE_MIN_MS_PER_QUESTION = 500; // chống nộp tức thì: serverElapsed >= asked*500
@@ -241,14 +263,18 @@ function meaningsOverlap(a, b) {
   for (let i = 0; i < ta.length; i++) for (let j = 0; j < tb.length; j++) if (ta[i] === tb[j]) return true;
   return false;
 }
-const VOCAB_QTYPES = ['meaning', 'reading', 'word'];
+/* V21: Từ vựng = meaning/word; Cách đọc Hán tự (kanji) = reading/kword. */
+const VOCAB_QTYPES = ['meaning', 'word'];
+const KANJI_QTYPES = ['reading', 'kword'];
 function vocabAnswerOf(entry, type) {
   if (type === 'meaning') return entry.meaning;
   if (type === 'reading') return entry.reading;
   return entry.word;
 }
 function vocabPromptOf(entry, type) {
-  return type === 'word' ? entry.meaning : entry.word;
+  if (type === 'word') return entry.meaning;
+  if (type === 'kword') return entry.reading;
+  return entry.word;
 }
 function distractorUnsafe(entry, cand, type) {
   if (cand === entry) return true;
@@ -259,6 +285,9 @@ function distractorUnsafe(entry, cand, type) {
   if (type === 'meaning') {
     if (meaningsOverlap(cand.meaning, entry.meaning)) return true;
   } else if (type === 'reading') {
+    if (normStr(cand.reading) === normStr(entry.reading)) return true;
+  } else if (type === 'kword') {
+    if (normStr(cand.word) === normStr(entry.word)) return true;
     if (normStr(cand.reading) === normStr(entry.reading)) return true;
   } else {
     if (normStr(cand.word) === normStr(entry.word)) return true;
@@ -275,8 +304,9 @@ function shuffle(arr, rnd) {
   return a;
 }
 /** 1 câu từ vựng (mirror buildQuestion của client). Trả null nếu không đủ distractor. */
-function buildVocabQuestion(pool, rnd, usedIdx) {
-  const type = VOCAB_QTYPES[Math.floor(rnd() * VOCAB_QTYPES.length)];
+function buildVocabQuestion(pool, rnd, usedIdx, mode) {
+  const types = mode === 'kanji' ? KANJI_QTYPES : VOCAB_QTYPES;
+  const type = types[Math.floor(rnd() * types.length)];
   let entry = null;
   let idx = -1;
   let tries = 0;
@@ -286,7 +316,7 @@ function buildVocabQuestion(pool, rnd, usedIdx) {
     tries++;
     if (usedIdx && usedIdx[idx]) continue;
     if (!cand || !cand.word || !cand.meaning) continue;
-    if (type === 'reading') {
+    if (type === 'reading' || type === 'kword') {
       if (normStr(cand.word) === normStr(cand.reading)) continue; // từ thuần kana lộ đáp án
       if (!cand.reading) continue;
     }
@@ -296,7 +326,7 @@ function buildVocabQuestion(pool, rnd, usedIdx) {
   if (!entry) {
     for (let k = 0; k < pool.length; k++) {
       const c2 = pool[k];
-      if (c2 && c2.word && c2.meaning && (type !== 'reading' || normStr(c2.word) !== normStr(c2.reading))) {
+      if (c2 && c2.word && c2.meaning && ((type !== 'reading' && type !== 'kword') || normStr(c2.word) !== normStr(c2.reading))) {
         entry = c2; idx = k; break;
       }
     }
@@ -409,7 +439,7 @@ function generateQuestions({ level, mode, seed, data, count = QUESTION_COUNT }) 
   let guard = 0;
   while (questions.length < count && guard < Math.max(500, count * 25)) {
     guard++;
-    const q = buildVocabQuestion(pool, rnd, usedIdx);
+    const q = buildVocabQuestion(pool, rnd, usedIdx, mode);
     if (!q) continue;
     if (usedWords[normStr(q.word)]) continue; // không lặp từ trong 1 lô câu
     usedWords[normStr(q.word)] = true;
@@ -448,8 +478,9 @@ function sanitizeQuestion(q) {
     type: q.type,
     prompt: q.prompt,
     options: q.options.slice(),
-    optionReadings: Array.isArray(q.optionReadings) ? q.optionReadings.slice() : null,
-    word: q.type === 'word' ? null : (q.word || null),
+    optionReadings: q.type === 'kword' ? null
+      : (Array.isArray(q.optionReadings) ? q.optionReadings.slice() : null),
+    word: (q.type === 'word' || q.type === 'kword') ? null : (q.word || null),
     reading: q.type === 'reading' ? null : (q.reading || null),
   };
 }
@@ -483,6 +514,91 @@ function weekKeyVN(ms) {
 }
 
 // ---------------------------------------------------------------------------
+// Mục 1: cấu hình giới hạn lượt (pure). battle_config/config do admin sửa
+// trực tiếp trên Firestore (client bị rules cấm đọc/ghi); server đọc mỗi lần
+// mở/nhận kèo nên đổi config có hiệu lực ngay không cần deploy. Giá trị hỏng
+// (không phải số nguyên >= 0) rơi về mặc định; 0 = khóa hẳn (công tắc tắt).
+// ---------------------------------------------------------------------------
+function normalizeBattleConfig(data) {
+  const d = data && typeof data === 'object' ? data : {};
+  const pick = (v, def) => (Number.isInteger(v) && v >= 0 && v <= 100000 ? v : def);
+  return {
+    dailyTurnLimitPerUser: pick(d.dailyTurnLimitPerUser, DEFAULT_DAILY_TURN_LIMIT_PER_USER),
+    dailyChallengeLimitGlobal: pick(d.dailyChallengeLimitGlobal, DEFAULT_DAILY_CHALLENGE_LIMIT_GLOBAL),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Mục 2: biệt danh (pure). 3–16 ký tự (đếm theo code point), chữ/số/khoảng
+// trắng/_/./-; lọc từ tục + tên dành riêng trên bản đã bỏ dấu + bỏ ký tự
+// ngăn cách (chống "c.ặ.c", "c a c"). Khóa duy nhất = bỏ dấu + thường hóa +
+// gộp khoảng trắng (chống trùng/giả mạo khác dấu). Server kiểm trong
+// transaction với battle_nicknames/{key} nên hai người giành cùng tên chỉ
+// một người được.
+// ---------------------------------------------------------------------------
+function stripDiacritics(s) {
+  return String(s == null ? '' : s)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd').replace(/Đ/g, 'D');
+}
+function nicknameKeyOf(nickname) {
+  return stripDiacritics(String(nickname || '').trim().replace(/\s+/g, ' ')).toLowerCase();
+}
+const NICKNAME_RESERVED = new Set([
+  'khach', 'yeu thu', 'nguoi choi', 'da xoa', 'admin', 'administrator',
+  'mod', 'moderator', 'system', 'sorakanji', 'sora kanji', 'ban quan tri',
+  'quan tri vien', 'nhan vien', 'ho tro', 'support',
+]);
+// Từ tục (bản bỏ dấu, so trên chuỗi đã bỏ mọi ký tự ngăn cách). Chỉ liệt kê
+// từ mạnh để tránh chặn nhầm tên thường; danh sách bổ sung được khi cần.
+const NICKNAME_PROFANITY = [
+  'cac', 'buoi', 'ditme', 'duma', 'dume', 'ducha', 'dcm', 'dmm', 'vcl',
+  'lonme', 'conlon', 'cailon', 'loz', 'l0n', 'c4c', 'd1t', 'ditconme',
+  'meocho', 'cho de', 'sucvat', 'matday', 'khon nan', 'fuck', 'fck',
+  'shit', 'bitch', 'pussy', 'dick', 'porn', 'sex', 'xxx',
+];
+function validateNickname(raw) {
+  if (typeof raw !== 'string') return { ok: false, error: 'Biệt danh không hợp lệ.' };
+  const nickname = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().replace(/\s+/g, ' ');
+  const len = [...nickname].length;
+  if (len < NICKNAME_MIN_LEN || len > NICKNAME_MAX_LEN) {
+    return { ok: false, error: `Biệt danh phải từ ${NICKNAME_MIN_LEN} đến ${NICKNAME_MAX_LEN} ký tự.` };
+  }
+  if (!/^[\p{L}\p{N} _.\-]+$/u.test(nickname)) {
+    return { ok: false, error: 'Biệt danh chỉ gồm chữ, số, khoảng trắng và _ . -' };
+  }
+  if (!/\p{L}/u.test(nickname)) {
+    return { ok: false, error: 'Biệt danh phải có ít nhất một chữ cái.' };
+  }
+  const key = nicknameKeyOf(nickname);
+  if (NICKNAME_RESERVED.has(key)) {
+    return { ok: false, error: 'Biệt danh này không dùng được. Hãy chọn tên khác.' };
+  }
+  const tokens = key.split(/[^a-z0-9]+/).filter(Boolean);
+  const badTokens = ['cac', 'lon', 'dit', 'du', 'dm', 'vl', 'cc', 'buoi', 'loz'];
+  if (tokens.some((t) => badTokens.includes(t))) {
+    return { ok: false, error: 'Biệt danh chứa từ không phù hợp. Hãy chọn tên khác.' };
+  }
+  const compact = key.replace(/[^a-z0-9]/g, '');
+  for (const bad of NICKNAME_PROFANITY) {
+    const b = bad.replace(/[^a-z0-9]/g, '');
+    if (b && compact.includes(b)) {
+      return { ok: false, error: 'Biệt danh chứa từ không phù hợp. Hãy chọn tên khác.' };
+    }
+  }
+  return { ok: true, nickname, key };
+}
+
+/** Tên hiển thị công khai của 1 hồ sơ: CHỈ biệt danh; chưa đặt -> 'Người
+ *  chơi'. Tuyệt đối không rơi về tên Google/email (displayName cũ). */
+function publicNameOf(playerData) {
+  const n = playerData && typeof playerData.nickname === 'string'
+    ? playerData.nickname.trim() : '';
+  return n || 'Người chơi';
+}
+
+// ---------------------------------------------------------------------------
 // battle_players + cộng tu vi (pure): chuẩn hóa hồ sơ, kẹp trần ngày, ghi
 // thắng/hòa/thua. Mọi đường cộng điểm (PvP chốt trận, đấu máy submit) đều qua
 // applyPlayerResult trong transaction của đường đó.
@@ -497,9 +613,13 @@ function normalizePlayer(data, now, fallbackName) {
   const d = data && typeof data === 'object' ? data : {};
   const dayKey = dayKeyVN(now);
   const weekKey = weekKeyVN(now);
+  const { displayName: _legacyGoogleName, ...rest } = d; // mục 2: xóa tên Google cũ khỏi hồ sơ
   return {
-    ...d, // giữ field lạ (đợt sau thêm nameplate…) khi ghi lại hồ sơ
-    displayName: typeof d.displayName === 'string' && d.displayName ? d.displayName : (fallbackName || 'Người chơi'),
+    ...rest, // giữ field lạ (nickname, accountCreatedAt…) khi ghi lại hồ sơ
+    nickname: typeof d.nickname === 'string' && d.nickname ? d.nickname : null,
+    nicknameKey: typeof d.nicknameKey === 'string' && d.nicknameKey ? d.nicknameKey : null,
+    nicknameChangedAt: typeof d.nicknameChangedAt === 'number' ? d.nicknameChangedAt : null,
+    accountCreatedAt: typeof d.accountCreatedAt === 'number' ? d.accountCreatedAt : null,
     tuViTotal: numOr0(d.tuViTotal),
     tuViToday: d.dayKey === dayKey ? numOr0(d.tuViToday) : 0,
     dayKey,
@@ -519,7 +639,7 @@ function normalizePlayer(data, now, fallbackName) {
  * pairLimited (PvP, cặp quá 3 trận tính tu vi/ngày) do caller xét trước và
  * truyền vào: amount = 0 dù chưa chạm trần ngày. Trả { doc, amount, capped }.
  */
-function applyPlayerResult(data, now, outcome, { fallbackName, pairLimited = false } = {}) {
+function applyPlayerResult(data, now, outcome, { fallbackName, pairLimited = false, blockedReason = null } = {}) {
   const doc = normalizePlayer(data, now, fallbackName);
   if (outcome === 'win') doc.wins += 1;
   else if (outcome === 'draw') doc.draws += 1;
@@ -528,7 +648,9 @@ function applyPlayerResult(data, now, outcome, { fallbackName, pairLimited = fal
   let capped = false;
   if (outcome === 'win') {
     capped = doc.tuViToday + TU_VI_PER_WIN > TU_VI_DAILY_CAP;
-    if (!capped && !pairLimited) amount = TU_VI_PER_WIN;
+    // blockedReason (mục 3: tài khoản <3 ngày / người thua đúng <5 câu) chặn
+    // cộng tu vi thách đấu; vẫn ghi trận thắng, không tiêu suất cặp/ngày.
+    if (!capped && !pairLimited && !blockedReason) amount = TU_VI_PER_WIN;
   }
   doc.tuViTotal += amount;
   doc.tuViToday += amount;
@@ -551,6 +673,45 @@ function createBattlePvp(deps) {
   const privRef = (db, id) => col(db, 'battle_private').doc(id);
   const playerRef = (db, uid) => col(db, 'battle_players').doc(uid);
   const machineRef = (db, id) => col(db, 'battle_machine_sessions').doc(id);
+  // Mục 1: config + bộ đếm lượt/ngày (client bị rules cấm đọc/ghi).
+  const configRef = (db) => col(db, 'battle_config').doc('config');
+  const globalDayRef = (db, dayKey) => col(db, 'battle_daily').doc(dayKey);
+  function userDayRef(db, uid, dayKey) {
+    const id = crypto.createHash('sha256').update(`${uid}\0${dayKey}`).digest('hex');
+    return col(db, 'battle_user_days').doc(id);
+  }
+  // Mục 2: khóa duy nhất biệt danh (client bị rules cấm đọc/ghi).
+  const nicknameRef = (db, key) => col(db, 'battle_nicknames').doc(key);
+  /** Mốc tuổi tài khoản (mục 3): Firebase Auth metadata.creationTime qua
+   *  Admin SDK — client không sửa được. Cache vào battle_players lúc vào
+   *  game; thiếu thì lấy tại chỗ lúc chốt trận. Lấy không được -> null
+   *  (chốt trận coi như chưa đủ tuổi, không cộng tu vi thách đấu). */
+  async function fetchAccountCreatedAt(uid) {
+    try {
+      if (deps.getAccountCreatedAt) {
+        const v = await deps.getAccountCreatedAt(uid);
+        return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      }
+      if (deps.admin && deps.admin.auth) {
+        const user = await deps.admin.auth().getUser(uid);
+        const t = user && user.metadata && user.metadata.creationTime
+          ? Date.parse(user.metadata.creationTime) : NaN;
+        return Number.isFinite(t) ? t : null;
+      }
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error('[battle-pvp] getUser creationTime failed', uid, err && err.message);
+    }
+    return null;
+  }
+  function fieldDelete() {
+    try {
+      if (deps.admin && deps.admin.firestore && deps.admin.firestore.FieldValue) {
+        return deps.admin.firestore.FieldValue.delete();
+      }
+    } catch (_) { /* test fake: không có sentinel */ }
+    return undefined;
+  }
   /** Doc đếm trận tính tu vi của 1 cặp trong 1 ngày; id là hash của
    *  (uid đã sắp xếp + dayKey) để không phụ thuộc ký tự trong uid. Doc chứa
    *  uids:[a,b] + dayKey + count để xóa dữ liệu user query array-contains. */
@@ -570,14 +731,13 @@ function createBattlePvp(deps) {
     }
     return auth;
   }
-  function displayNameOf(auth) {
-    const token = auth.token || {};
-    let name = typeof token.name === 'string' ? token.name.trim() : '';
-    if (!name && typeof token.email === 'string' && token.email.includes('@')) {
-      name = token.email.split('@')[0].trim();
+  // Mục 2: KHÔNG còn lấy tên Google/email làm tên hiển thị ở bất cứ đâu.
+  function requireNickname(player) {
+    if (!player || !player.nickname) {
+      throw new HttpsError('failed-precondition',
+        'Hãy đặt biệt danh trước khi thách đấu. Biệt danh 3–16 ký tự, không trùng người khác.');
     }
-    if (!name) name = 'Người chơi';
-    return name.slice(0, 60);
+    return player.nickname;
   }
   function validLevel(level) {
     const lv = typeof level === 'string' ? level.trim().toUpperCase() : '';
@@ -591,7 +751,7 @@ function createBattlePvp(deps) {
     }
     let m = String(mode).trim().toLowerCase();
     if (MODE_ALIASES[m]) m = MODE_ALIASES[m];
-    if (!MODES.includes(m)) throw new HttpsError('invalid-argument', 'Chế độ không hợp lệ (vocab/grammar/particles).');
+    if (!MODES.includes(m)) throw new HttpsError('invalid-argument', 'Chế độ không hợp lệ (vocab/kanji/grammar/particles).');
     return m;
   }
   function validChar(char) {
@@ -640,23 +800,53 @@ function createBattlePvp(deps) {
   // KHÔNG reset tuViToday/tuViWeek ở đây (ghi ngoài transaction có thể đè
   // bộ đếm vừa cộng); việc reset theo ngày/tuần nằm trong applyPlayerResult
   // lúc chốt trận. Client không ghi trực tiếp được (rules cấm).
-  async function ensurePlayer(db, uid, name) {
+  async function ensurePlayer(db, uid) {
     const ref = playerRef(db, uid);
     const snap = await ref.get();
     const now = nowFn();
     if (!snap.exists) {
-      const doc = normalizePlayer(null, now, name);
+      const doc = normalizePlayer(null, now);
+      doc.accountCreatedAt = await fetchAccountCreatedAt(uid);
       await ref.set(doc);
       return doc;
     }
     const data = snap.data() || {};
-    // Chỉ cập nhật tên ngoài transaction; field thiếu/bộ đếm do
-    // normalizePlayer xử lý lúc chốt trận (tránh ghi đè bộ đếm vừa cộng).
-    if (data.displayName !== name) {
-      await ref.set({ displayName: name, updatedAt: now }, { merge: true });
-      data.displayName = name;
+    // Dọn tên Google cũ + đóng dấu tuổi tài khoản (merge, không đụng bộ đếm).
+    const patch = {};
+    if ('displayName' in data) {
+      const del = fieldDelete();
+      if (del !== undefined) patch.displayName = del;
+      delete data.displayName;
+    }
+    if (typeof data.accountCreatedAt !== 'number') {
+      const created = await fetchAccountCreatedAt(uid);
+      if (created != null) {
+        patch.accountCreatedAt = created;
+        data.accountCreatedAt = created;
+      }
+    }
+    if (Object.keys(patch).length) {
+      patch.updatedAt = now;
+      await ref.set(patch, { merge: true });
     }
     return data;
+  }
+
+  /** Đọc config + lượt hôm nay của user (ngoài transaction, cho profile/UI). */
+  async function readTurnState(db, uid, now) {
+    const dayKey = dayKeyVN(now);
+    const [cfgSnap, userSnap, globalSnap] = await Promise.all([
+      configRef(db).get(),
+      userDayRef(db, uid, dayKey).get(),
+      globalDayRef(db, dayKey).get(),
+    ]);
+    const config = normalizeBattleConfig(cfgSnap.exists ? cfgSnap.data() : null);
+    return {
+      dayKey,
+      config,
+      turnsUsedToday: userSnap.exists ? numOr0((userSnap.data() || {}).count) : 0,
+      challengesTodayGlobal: globalSnap.exists ? numOr0((globalSnap.data() || {}).count) : 0,
+    };
   }
 
   function emptySide() {
@@ -776,22 +966,51 @@ function createBattlePvp(deps) {
     }
     const pairLimited = !!pair && pairCount >= PAIR_DAILY_LIMIT;
 
+    // Mục 3 chống cày (chỉ thách đấu, server kiểm lúc chốt):
+    //  - người thua đúng < 5 câu -> người thắng không được tu vi;
+    //  - tài khoản người thắng < 3 ngày tuổi (Firebase Auth creationTime,
+    //    cache trong hồ sơ; thiếu thì lấy tại chỗ) -> không được tu vi.
+    // Trận vẫn ghi thắng/thua; suất cặp 3 trận/ngày không bị tiêu.
+    let blockedReason = null;
+    let loserRight = null;
+    let winnerAccountAgeDays = null;
+    if (winnerUid) {
+      const loserSide = winnerUid === openerUid ? priv.receiver : priv.opener;
+      loserRight = loserSide ? numOr0(loserSide.right) : 0;
+      const winnerSnap = winnerUid === openerUid ? openerSnap : receiverSnap;
+      let createdAt = winnerSnap && winnerSnap.exists
+        ? (winnerSnap.data() || {}).accountCreatedAt : null;
+      if (typeof createdAt !== 'number') createdAt = await fetchAccountCreatedAt(winnerUid);
+      if (typeof createdAt === 'number') {
+        winnerAccountAgeDays = Math.floor((now - createdAt) / 86400000);
+      }
+      if (loserRight < LOSER_MIN_CORRECT) blockedReason = 'loserTooFewCorrect';
+      else if (typeof createdAt !== 'number' || now - createdAt < ACCOUNT_MIN_AGE_MS) {
+        blockedReason = 'accountTooYoung';
+      }
+    }
+
     const outcomeOf = (uid) => (!winnerUid ? 'draw' : uid === winnerUid ? 'win' : 'lose');
     let winnerResult = null;
     const sides = [
-      { uid: openerUid, snap: openerSnap, name: pub.openerName },
-      { uid: receiverUid, snap: receiverSnap, name: pub.receiverName },
+      { uid: openerUid, snap: openerSnap },
+      { uid: receiverUid, snap: receiverSnap },
     ];
     for (const side of sides) {
       if (!side.uid) continue;
+      const isWinner = side.uid === winnerUid;
       const result = applyPlayerResult(
         side.snap && side.snap.exists ? side.snap.data() : null,
         now,
         outcomeOf(side.uid),
-        { fallbackName: side.name, pairLimited: side.uid === winnerUid && pairLimited }
+        {
+          pairLimited: isWinner && pairLimited,
+          blockedReason: isWinner ? blockedReason : null,
+        }
       );
+      // Đóng dấu tuổi tài khoản nếu vừa lấy được lúc chốt (hồ sơ cũ).
       tx.set(playerRef(db, side.uid), result.doc);
-      if (side.uid === winnerUid) winnerResult = result;
+      if (isWinner) winnerResult = result;
     }
 
     const amount = winnerResult ? winnerResult.amount : 0;
@@ -808,6 +1027,10 @@ function createBattlePvp(deps) {
       amount,
       capped: winnerResult ? winnerResult.capped : false,
       pairLimited: winnerUid ? pairLimited : false,
+      blockedReason: winnerUid ? blockedReason : null,
+      loserRight,
+      loserMinCorrect: LOSER_MIN_CORRECT,
+      winnerAccountAgeDays,
       dayKey,
       winnerTuViTotal: winnerResult ? winnerResult.doc.tuViTotal : null,
       winnerRealm: winnerResult ? realmForTuVi(winnerResult.doc.tuViTotal) : null,
@@ -828,8 +1051,22 @@ function createBattlePvp(deps) {
     const mode = validMode(data.mode);
     const char = validChar(data.char);
     const db = getDb();
-    const name = displayNameOf(auth);
-    const player = await ensurePlayer(db, auth.uid, name);
+    const player = await ensurePlayer(db, auth.uid);
+    const name = requireNickname(player); // mục 2: chưa có biệt danh thì không mở kèo
+
+    // Mục 1 kiểm nhanh trước khi sinh câu (kiểm authoritative trong tx dưới):
+    // lượt cá nhân/ngày + công tắc tổng kèo/ngày, config đọc tươi mỗi lần.
+    {
+      const st = await readTurnState(db, auth.uid, nowFn());
+      if (st.turnsUsedToday >= st.config.dailyTurnLimitPerUser) {
+        throw new HttpsError('resource-exhausted',
+          `Bạn đã dùng hết ${st.config.dailyTurnLimitPerUser} lượt thách đấu hôm nay (mở + nhận kèo tính chung, giờ Việt Nam). Mai quay lại nhé!`);
+      }
+      if (st.challengesTodayGlobal >= st.config.dailyChallengeLimitGlobal) {
+        throw new HttpsError('resource-exhausted',
+          'Hôm nay hệ thống đã đủ số kèo thách đấu. Mai quay lại nhé!');
+      }
+    }
 
     // Chống spam: tối đa MAX_ACTIVE_PER_OPENER kèo đang sống của 1 người mở.
     const mine = await col(db, 'battle_challenges').where('openerUid', '==', auth.uid).limit(100).get();
@@ -894,18 +1131,55 @@ function createBattlePvp(deps) {
       receiverUid: null,
       tuViAwarded: false,
       tuViAward: null,
+      openerTurnDayKey: null, // mục 1: ngày đã trừ lượt (để hoàn khi hệ thống hủy)
+      receiverTurnDayKey: null,
+      openerTurnRefunded: false,
+      receiverTurnRefunded: false,
+      globalTurnRefunded: false,
     };
+    let turnInfo = null;
     await db.runTransaction(async (tx) => {
-      // Snapshot tu vi/cảnh giới đọc lại trong transaction cho đúng thời điểm
-      // tạo kèo (read trước write).
+      // Mục 1: trừ lượt nguyên tử cùng lúc tạo kèo — đọc config + 2 bộ đếm
+      // + hồ sơ trong tx (mọi read trước mọi write). Hai request đồng thời
+      // giành lượt cuối: Firestore tx retry, chỉ một qua được.
+      const dayKey = dayKeyVN(now);
+      const cfgSnap = await tx.get(configRef(db));
+      const config = normalizeBattleConfig(cfgSnap.exists ? cfgSnap.data() : null);
+      const userDaySnap = await tx.get(userDayRef(db, auth.uid, dayKey));
+      const globalSnap = await tx.get(globalDayRef(db, dayKey));
       const pSnap = await tx.get(playerRef(db, auth.uid));
-      const total = pSnap.exists ? numOr0((pSnap.data() || {}).tuViTotal) : numOr0(player.tuViTotal);
+      const pData = pSnap.exists ? (pSnap.data() || {}) : {};
+      requireNickname(pData);
+      const userCount = userDaySnap.exists ? numOr0((userDaySnap.data() || {}).count) : 0;
+      const globalCount = globalSnap.exists ? numOr0((globalSnap.data() || {}).count) : 0;
+      if (userCount >= config.dailyTurnLimitPerUser) {
+        throw new HttpsError('resource-exhausted',
+          `Bạn đã dùng hết ${config.dailyTurnLimitPerUser} lượt thách đấu hôm nay (mở + nhận kèo tính chung, giờ Việt Nam). Mai quay lại nhé!`);
+      }
+      if (globalCount >= config.dailyChallengeLimitGlobal) {
+        throw new HttpsError('resource-exhausted',
+          'Hôm nay hệ thống đã đủ số kèo thách đấu. Mai quay lại nhé!');
+      }
+      const total = numOr0(pData.tuViTotal);
+      pub.openerName = pData.nickname; // snapshot biệt danh, không bao giờ tên Google
       pub.openerTuVi = total;
       pub.openerRealm = realmForTuVi(total);
+      priv.openerTurnDayKey = dayKey;
+      tx.set(userDayRef(db, auth.uid, dayKey),
+        { uid: auth.uid, dayKey, count: userCount + 1, updatedAt: now });
+      tx.set(globalDayRef(db, dayKey),
+        { dayKey, count: globalCount + 1, updatedAt: now });
+      turnInfo = {
+        dayKey,
+        turnsUsedToday: userCount + 1,
+        dailyTurnLimitPerUser: config.dailyTurnLimitPerUser,
+        challengesTodayGlobal: globalCount + 1,
+        dailyChallengeLimitGlobal: config.dailyChallengeLimitGlobal,
+      };
       tx.set(pubRef(db, id), pub);
       tx.set(privRef(db, id), priv);
     });
-    return { id };
+    return { id, ...turnInfo };
   }
 
   // =========================================================================
@@ -1084,6 +1358,25 @@ function createBattlePvp(deps) {
     });
   }
 
+  /** Mục 2: tên công khai luôn là biệt danh HIỆN TẠI tra từ hồ sơ; snapshot
+   *  cũ chứa tên Google không bao giờ được trả xuống. Chưa đặt biệt danh ->
+   *  'Người chơi'; tài khoản đã xóa (uid null) -> 'Đã xóa'. */
+  async function resolvePublicNames(db, pubs) {
+    const uids = new Set();
+    for (const pub of pubs) {
+      if (pub.openerUid) uids.add(pub.openerUid);
+      if (pub.claimedByUid) uids.add(pub.claimedByUid);
+    }
+    const names = {};
+    await Promise.all([...uids].map(async (uid) => {
+      const snap = await playerRef(db, uid).get();
+      names[uid] = snap.exists ? publicNameOf(snap.data()) : 'Người chơi';
+    }));
+    const nameFor = (uid) => (uid ? (names[uid] || 'Người chơi') : 'Đã xóa');
+    return { opener: (pub) => nameFor(pub.openerUid),
+             receiver: (pub) => (pub.claimedByUid || pub.receiverName ? nameFor(pub.claimedByUid) : null) };
+  }
+
   // =========================================================================
   // battleListChallenges({level?, mode?}) -> {items:[public + id + msLeft]}
   // =========================================================================
@@ -1103,9 +1396,12 @@ function createBattlePvp(deps) {
       .filter((it) => !level || it.level === level)
       .filter((it) => !mode || it.mode === mode)
       .sort((a, b) => a.expiresAt - b.expiresAt)
-      .slice(0, 20)
-      .map((it) => ({
+      .slice(0, 20);
+    const names = await resolvePublicNames(db, items);
+    const out = items.map((it) => ({
         ...it,
+        openerName: names.opener(it),
+        receiverName: names.receiver(it),
         openerTuVi: typeof it.openerTuVi === 'number' ? it.openerTuVi : null,
         openerRealm: snapshotRealm(it.openerTuVi, it.openerRealm),
         receiverTuVi: typeof it.receiverTuVi === 'number' ? it.receiverTuVi : null,
@@ -1113,7 +1409,8 @@ function createBattlePvp(deps) {
         msLeft: it.expiresAt - now,
         isMine: it.openerUid === auth.uid,
       }));
-    return { items };
+    const turn = await readTurnState(db, auth.uid, now);
+    return { items: out, ...turn };
   }
 
   // =========================================================================
@@ -1125,8 +1422,8 @@ function createBattlePvp(deps) {
     const id = validId(data.id);
     const char = validChar(data.char);
     const db = getDb();
-    const name = displayNameOf(auth);
-    const player = await ensurePlayer(db, auth.uid, name);
+    const player = await ensurePlayer(db, auth.uid);
+    requireNickname(player); // mục 2
     let realm = realmForTuVi(player.tuViTotal);
     return db.runTransaction(async (tx) => {
       const { pub, priv } = await readPairTx(tx, db, id);
@@ -1140,11 +1437,30 @@ function createBattlePvp(deps) {
       if (pub.expiresAt <= now) {
         throw new HttpsError('failed-precondition', 'Kèo đã hết hạn.');
       }
-      // Snapshot tu vi/cảnh giới người nhận đọc trong transaction (read
-      // trước mọi write bên dưới).
+      // Mục 1: nhận kèo cũng trừ 1 lượt của người nhận (mở+nhận tính
+      // chung). Công tắc tổng 60 đếm kèo MỚI lúc mở nên nhận kèo có sẵn
+      // không trừ thêm suất toàn hệ thống. Mọi read trước mọi write.
+      const dayKey = dayKeyVN(now);
+      const cfgSnap = await tx.get(configRef(db));
+      const config = normalizeBattleConfig(cfgSnap.exists ? cfgSnap.data() : null);
+      const userDaySnap = await tx.get(userDayRef(db, auth.uid, dayKey));
+      const userCount = userDaySnap.exists ? numOr0((userDaySnap.data() || {}).count) : 0;
+      if (userCount >= config.dailyTurnLimitPerUser) {
+        throw new HttpsError('resource-exhausted',
+          `Bạn đã dùng hết ${config.dailyTurnLimitPerUser} lượt thách đấu hôm nay (mở + nhận kèo tính chung, giờ Việt Nam). Mai quay lại nhé!`);
+      }
       const pSnap = await tx.get(playerRef(db, auth.uid));
-      const receiverTotal = pSnap.exists ? numOr0((pSnap.data() || {}).tuViTotal) : numOr0(player.tuViTotal);
+      const pData = pSnap.exists ? (pSnap.data() || {}) : {};
+      const name = requireNickname(pData);
+      const openerSnap = pub.openerUid ? await tx.get(playerRef(db, pub.openerUid)) : null;
+      const openerName = openerSnap && openerSnap.exists
+        ? publicNameOf(openerSnap.data()) : 'Người chơi';
+      const receiverTotal = numOr0(pData.tuViTotal);
       realm = realmForTuVi(receiverTotal);
+      pub.openerName = openerName; // làm sạch snapshot cũ (tên Google) khi ghi lại
+      priv.receiverTurnDayKey = dayKey;
+      tx.set(userDayRef(db, auth.uid, dayKey),
+        { uid: auth.uid, dayKey, count: userCount + 1, updatedAt: now });
       pub.status = 'claimed';
       pub.claimedByUid = auth.uid;
       pub.claimedAt = now;
@@ -1165,11 +1481,13 @@ function createBattlePvp(deps) {
         id,
         level: pub.level,
         mode: pub.mode,
-        openerName: pub.openerName,
+        openerName,
         openerTuVi: typeof pub.openerTuVi === 'number' ? pub.openerTuVi : null,
         openerRealm: snapshotRealm(pub.openerTuVi, pub.openerRealm),
         openerChar: pub.openerChar,
         receiverName: name,
+        turnsUsedToday: userCount + 1,
+        dailyTurnLimitPerUser: config.dailyTurnLimitPerUser,
         receiverTuVi: pub.receiverTuVi,
         receiverRealm: realm,
         receiverChar: char,
@@ -1192,6 +1510,7 @@ function createBattlePvp(deps) {
     const now = nowFn();
     const isOpener = pub.openerUid === auth.uid;
     const isReceiver = pub.claimedByUid && pub.claimedByUid === auth.uid;
+    const names = await resolvePublicNames(db, [pub]); // mục 2: không lộ snapshot tên Google cũ
     if (!isOpener && !isReceiver) {
       if (pub.status !== 'open') {
         throw new HttpsError('permission-denied', 'Kèo này không còn trên bảng thách đấu.');
@@ -1200,6 +1519,8 @@ function createBattlePvp(deps) {
         id,
         role: null,
         ...pub,
+        openerName: names.opener(pub),
+        receiverName: names.receiver(pub),
         openerTuVi: typeof pub.openerTuVi === 'number' ? pub.openerTuVi : null,
         openerRealm: snapshotRealm(pub.openerTuVi, pub.openerRealm),
         receiverTuVi: typeof pub.receiverTuVi === 'number' ? pub.receiverTuVi : null,
@@ -1224,11 +1545,11 @@ function createBattlePvp(deps) {
       totalMs: side.totalMs,
       hpOpener: pub.hpOpener,
       hpReceiver: pub.hpReceiver,
-      openerName: pub.openerName,
+      openerName: names.opener(pub),
       openerTuVi: typeof pub.openerTuVi === 'number' ? pub.openerTuVi : null,
       openerRealm: snapshotRealm(pub.openerTuVi, pub.openerRealm),
       openerChar: pub.openerChar,
-      receiverName: pub.receiverName,
+      receiverName: names.receiver(pub),
       receiverTuVi: typeof pub.receiverTuVi === 'number' ? pub.receiverTuVi : null,
       receiverRealm: snapshotRealm(pub.receiverTuVi, pub.receiverRealm),
       receiverChar: pub.receiverChar,
@@ -1363,8 +1684,8 @@ function createBattlePvp(deps) {
     const level = validLevel(data.level);
     const mode = validMode(data.mode);
     const db = getDb();
-    const name = displayNameOf(auth);
-    const player = await ensurePlayer(db, auth.uid, name);
+    const player = await ensurePlayer(db, auth.uid);
+    requireNickname(player); // mục 2: đã đăng nhập vào game phải có biệt danh (khách đấu máy không qua server, hiện 'Khách')
     const questions = await generateMachineQuestions(level, mode);
     const now = nowFn();
     const sessionId = col(db, 'battle_machine_sessions').doc().id;
@@ -1447,7 +1768,6 @@ function createBattlePvp(deps) {
       totalClaimedMs += choice === null ? QUESTION_MS : ans.claimedMs;
     }
     const db = getDb();
-    const name = displayNameOf(auth);
     return db.runTransaction(async (tx) => {
       const snap = await tx.get(machineRef(db, sessionId));
       const session = snap.exists ? snap.data() : null;
@@ -1481,7 +1801,9 @@ function createBattlePvp(deps) {
       const playerSnap = await tx.get(playerRef(db, auth.uid));
       const playerData = playerSnap.exists ? playerSnap.data() : null;
       const realmBefore = realmForTuVi(playerData ? playerData.tuViTotal : 0);
-      const applied = applyPlayerResult(playerData, now, replay.outcome, { fallbackName: name });
+      // Mục 3 chỉ áp thách đấu: đấu máy GIỮ NGUYÊN (không xét tuổi tài
+      // khoản, không xét số câu đúng của 'người thua' là máy).
+      const applied = applyPlayerResult(playerData, now, replay.outcome, {});
       const result = {
         outcome: replay.outcome,
         right: replay.right,
@@ -1531,6 +1853,15 @@ function createBattlePvp(deps) {
     let deletedMachineSessions = 0;
     let deletedPairDays = 0;
 
+    // Mục 2: giải phóng biệt danh để người khác dùng lại sau khi xóa tài khoản.
+    const meSnap = await playerRef(db, uid).get();
+    const meData = meSnap.exists ? (meSnap.data() || {}) : {};
+    if (meData.nicknameKey) {
+      const nickSnap = await nicknameRef(db, meData.nicknameKey).get();
+      if (nickSnap.exists && (nickSnap.data() || {}).uid === uid) {
+        await nicknameRef(db, meData.nicknameKey).delete();
+      }
+    }
     await playerRef(db, uid).delete();
 
     const [machineSnap, pairSnap] = await Promise.all([
@@ -1569,6 +1900,36 @@ function createBattlePvp(deps) {
       // claimed/done/expired: ẩn danh + xóa bài làm của mình; chưa chốt -> hủy.
       const vSnap = await privRef(db, doc.id).get();
       const priv = vSnap.exists ? vSnap.data() : null;
+      // Mục 1: kèo claimed bị HỆ THỐNG hủy (một bên xóa tài khoản) -> hoàn
+      // lượt cho cả hai bên + hoàn suất toàn hệ thống, đúng ngày đã trừ,
+      // cờ *Refunded chống hoàn hai lần. Kèo hết hạn/bỏ dở KHÔNG hoàn.
+      if (pub.status === 'claimed' && priv) {
+        await db.runTransaction(async (tx) => {
+          const freshPrivSnap = await tx.get(privRef(db, doc.id));
+          const fp = freshPrivSnap.exists ? (freshPrivSnap.data() || {}) : {};
+          const jobs = [];
+          const plan = (turnUid, dayKey, flag) => {
+            if (turnUid && dayKey && !fp[flag]) jobs.push({ ref: userDayRef(db, turnUid, dayKey), flag });
+          };
+          plan(pub.openerUid, fp.openerTurnDayKey, 'openerTurnRefunded');
+          plan(pub.claimedByUid, fp.receiverTurnDayKey, 'receiverTurnRefunded');
+          if (fp.openerTurnDayKey && !fp.globalTurnRefunded) {
+            jobs.push({ ref: globalDayRef(db, fp.openerTurnDayKey), flag: 'globalTurnRefunded' });
+          }
+          const snaps = [];
+          for (const j of jobs) snaps.push(await tx.get(j.ref));
+          jobs.forEach((j, i) => {
+            const cur = snaps[i].exists ? numOr0((snaps[i].data() || {}).count) : 0;
+            const data = snaps[i].exists ? { ...(snaps[i].data() || {}) } : {};
+            data.count = Math.max(0, cur - 1);
+            data.updatedAt = now;
+            tx.set(j.ref, data);
+            fp[j.flag] = true;
+            priv[j.flag] = true;
+          });
+          if (jobs.length) tx.set(privRef(db, doc.id), fp);
+        });
+      }
       if (isOpener) {
         pub.openerUid = null;
         pub.openerName = 'Đã xóa';
@@ -1654,7 +2015,7 @@ function createBattlePvp(deps) {
       if (score !== lastScore) { lastRank = i + 1; lastScore = score; }
       return {
         rank: lastRank,
-        name: typeof p.displayName === 'string' && p.displayName ? p.displayName : 'Người chơi',
+        name: publicNameOf(p), // mục 2: chỉ biệt danh
         realm: realmForTuVi(numOr0(p.tuViTotal)),
         tuVi: score,
         tuViTotal: numOr0(p.tuViTotal),
@@ -1671,11 +2032,75 @@ function createBattlePvp(deps) {
         tuVi: myScore,
         tuViTotal: meData ? numOr0(meData.tuViTotal) : 0,
         realm: realmForTuVi(meData ? numOr0(meData.tuViTotal) : 0),
-        name: meData && typeof meData.displayName === 'string' && meData.displayName
-          ? meData.displayName : displayNameOf(auth),
+        name: publicNameOf(meData), // mục 2: chỉ biệt danh, chưa đặt -> 'Người chơi'
         inTop: items.some((it) => it.isMe),
       },
     };
+  }
+
+  // =========================================================================
+  // battleGetProfile({}) — mục 1+2: biệt danh, tu vi, lượt hôm nay + giới
+  // hạn từ config (client chỉ đọc kết quả, không tự sửa config được).
+  // battleSetNickname({nickname}) — đặt lần đầu / đổi tối đa 1 lần/30 ngày;
+  // duy nhất nguyên tử qua battle_nicknames/{key} trong transaction.
+  // =========================================================================
+  async function getProfile(request) {
+    const auth = requireAuth(request);
+    const db = getDb();
+    const player = await ensurePlayer(db, auth.uid);
+    const now = nowFn();
+    const turn = await readTurnState(db, auth.uid, now);
+    const changedAt = typeof player.nicknameChangedAt === 'number' ? player.nicknameChangedAt : null;
+    return {
+      nickname: player.nickname || null,
+      needsNickname: !player.nickname,
+      nicknameChangedAt: changedAt,
+      nicknameChangeAvailableAt: player.nickname && changedAt
+        ? changedAt + NICKNAME_CHANGE_COOLDOWN_MS : null,
+      tuViTotal: numOr0(player.tuViTotal),
+      realm: realmForTuVi(player.tuViTotal),
+      accountCreatedAt: typeof player.accountCreatedAt === 'number' ? player.accountCreatedAt : null,
+      ...turn,
+    };
+  }
+
+  async function setNickname(request) {
+    const auth = requireAuth(request);
+    const v = validateNickname((request.data || {}).nickname);
+    if (!v.ok) throw new HttpsError('invalid-argument', v.error);
+    const db = getDb();
+    await ensurePlayer(db, auth.uid);
+    const now = nowFn();
+    return db.runTransaction(async (tx) => {
+      const pSnap = await tx.get(playerRef(db, auth.uid));
+      const pData = pSnap.exists ? (pSnap.data() || {}) : {};
+      const oldKey = pData.nicknameKey || null;
+      if (oldKey === v.key && pData.nickname === v.nickname) {
+        return { nickname: v.nickname, unchanged: true };
+      }
+      const nickSnap = await tx.get(nicknameRef(db, v.key));
+      if (nickSnap.exists && (nickSnap.data() || {}).uid !== auth.uid) {
+        throw new HttpsError('already-exists', 'Biệt danh này đã có người dùng. Hãy chọn tên khác.');
+      }
+      if (pData.nickname && typeof pData.nicknameChangedAt === 'number'
+          && now - pData.nicknameChangedAt < NICKNAME_CHANGE_COOLDOWN_MS) {
+        const next = new Date(pData.nicknameChangedAt + NICKNAME_CHANGE_COOLDOWN_MS);
+        throw new HttpsError('failed-precondition',
+          `Biệt danh chỉ đổi được 1 lần trong 30 ngày. Bạn đổi lại được từ ${dayKeyVN(next.getTime())}.`);
+      }
+      const doc = normalizePlayer(pData, now);
+      doc.nickname = v.nickname;
+      doc.nicknameKey = v.key;
+      doc.nicknameChangedAt = now;
+      tx.set(nicknameRef(db, v.key), { uid: auth.uid, nickname: v.nickname, updatedAt: now });
+      if (oldKey && oldKey !== v.key) tx.delete(nicknameRef(db, oldKey));
+      tx.set(playerRef(db, auth.uid), doc);
+      return {
+        nickname: v.nickname,
+        nicknameChangedAt: now,
+        nicknameChangeAvailableAt: now + NICKNAME_CHANGE_COOLDOWN_MS,
+      };
+    });
   }
 
   async function deleteMyData(request) {
@@ -1707,6 +2132,8 @@ function createBattlePvp(deps) {
     battleMachineExtend: deps.onCall(callOpts, wrap(machineExtend, 'machineExtend')),
     battleMachineSubmit: deps.onCall(callOpts, wrap(machineSubmit, 'machineSubmit')),
     battleLeaderboard: deps.onCall(callOpts, wrap(leaderboard, 'leaderboard')),
+    battleGetProfile: deps.onCall(callOpts, wrap(getProfile, 'getProfile')),
+    battleSetNickname: deps.onCall(callOpts, wrap(setNickname, 'setNickname')),
     battleDeleteMyData: deps.onCall(callOpts, wrap(deleteMyData, 'deleteMyData')),
     battleSweepChallenges: deps.onSchedule(
       { schedule: 'every 1 minutes', region: REGION, timeZone: 'Asia/Ho_Chi_Minh', memory: '256MiB', timeoutSeconds: 120 },
@@ -1739,7 +2166,7 @@ function createBattlePvp(deps) {
   exportsObj._handlers = {
     createChallenge, nextQuestion, submitAnswer, listChallenges,
     claimChallenge, getChallenge, machineStart, machineExtend, machineSubmit,
-    deleteMyData, sweep, deleteUserBattleData, leaderboard,
+    deleteMyData, sweep, deleteUserBattleData, leaderboard, getProfile, setNickname,
   };
   return exportsObj;
 }
@@ -1772,8 +2199,11 @@ module.exports = {
     machineDamage, replayMachine, normalizePlayer, applyPlayerResult,
     meaningsOverlap, distractorUnsafe, buildVocabQuestion, generateQuestions,
     sanitizeQuestion, machineQuestionForClient, rngFromSeed, dayKeyVN, weekKeyVN,
+    normalizeBattleConfig, validateNickname, nicknameKeyOf, publicNameOf,
     REALMS, TIER_COSTS, REALM_STARTS, DAI_DE_THRESHOLD, QUESTION_COUNT,
     TU_VI_PER_WIN, TU_VI_DAILY_CAP, PAIR_DAILY_LIMIT, MACHINE_QUESTION_BATCH,
+    DEFAULT_DAILY_TURN_LIMIT_PER_USER, DEFAULT_DAILY_CHALLENGE_LIMIT_GLOBAL,
+    ACCOUNT_MIN_AGE_MS, LOSER_MIN_CORRECT, NICKNAME_CHANGE_COOLDOWN_MS,
   },
   // Getter lười: index.js lấy từng export qua đây để không load firebase sớm.
   get functions() { return getDefault(); },

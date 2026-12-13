@@ -125,7 +125,8 @@ eq([1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 21].map((c) => _pure.machineDamage(c)).join(
   const lose = _pure.applyPlayerResult(null, now, 'lose', { fallbackName: 'An' });
   eq(lose.amount, 0, 'thua +0');
   eq(lose.doc.losses, 1, 'losses +1');
-  eq(lose.doc.displayName, 'An', 'hồ sơ thiếu -> tạo mới với tên fallback');
+  ok(!('displayName' in lose.doc), 'mục 2: hồ sơ mới không lưu tên Google');
+  eq(lose.doc.nickname, null, 'hồ sơ mới chưa có biệt danh');
 }
 
 console.log('[pure] dayKey/weekKey VN');
@@ -259,8 +260,10 @@ async function integration() {
     db,
     fetchImpl: fakeFetch,
     now: () => now,
+    getAccountCreatedAt: async () => now - 30 * 86400000, // tài khoản cũ >3 ngày
   });
   const H = battle._handlers;
+  db._store.set('battle_config/config', { dailyTurnLimitPerUser: 1000, dailyChallengeLimitGlobal: 1000 });
   const asA = { auth: { uid: 'userA', token: { name: 'An', email: 'an@example.com', firebase: { sign_in_provider: 'google.com' } } } };
   const asB = { auth: { uid: 'userB', token: { email: 'binh@example.com', firebase: { sign_in_provider: 'google.com' } } } };
   const asC = { auth: { uid: 'userC', token: { name: 'Chi', firebase: { sign_in_provider: 'google.com' } } } };
@@ -273,6 +276,9 @@ async function integration() {
   );
   ok(true, 'anonymous bị chặn tạo kèo');
 
+  await H.setNickname(call(asA, { nickname: 'An Kiếm' }));
+  await H.setNickname(call(asB, { nickname: 'Bình Ninja' }));
+  await H.setNickname(call(asC, { nickname: 'Chi Pháp' }));
   const { id } = await H.createChallenge(call(asA, { level: 'N5', mode: 'grammar', char: 'ninja' }));
   ok(id, 'tạo kèo draft, nhận id');
   const priv = () => db._store.get(`battle_private/${id}`);
@@ -284,7 +290,8 @@ async function integration() {
   ok(priv().seed, 'private có seed');
   const playerA = db._store.get('battle_players/userA');
   eq(playerA.tuViTotal, 0, 'battle_players tạo mới, tuViTotal 0');
-  eq(playerA.displayName, 'An', 'tên từ auth token');
+  eq(playerA.nickname, 'An Kiếm', 'hồ sơ lưu biệt danh');
+  ok(!('displayName' in playerA), 'hồ sơ không lưu tên Google');
 
   // Opener chơi 20 câu: đúng hết, mỗi câu 2s.
   for (let i = 0; i < 20; i++) {
@@ -320,7 +327,8 @@ async function integration() {
   await assert.rejects(H.claimChallenge(call(asA, { id, char: 'mage' })), (e) => e.code === 'failed-precondition');
   ok(true, 'không nhận kèo của chính mình');
   const claim = await H.claimChallenge(call(asB, { id, char: 'mage' }));
-  eq(claim.receiverName, 'binh', 'tên receiver từ phần trước @ khi không có name');
+  eq(claim.receiverName, 'Bình Ninja', 'tên receiver là biệt danh');
+  eq(claim.openerName, 'An Kiếm', 'tên opener là biệt danh');
   eq(claim.receiverTuVi, 0, 'claim trả snapshot receiverTuVi');
   eq(pub().receiverTuVi, 0, 'pub lưu snapshot receiverTuVi');
   eq(pub().status, 'claimed', 'claim -> claimed');
@@ -397,15 +405,16 @@ async function integration() {
   eq(db._store.get(`battle_challenges/${id2}`).status, 'done', 'kèo bỏ dở -> done');
   eq(db._store.get(`battle_challenges/${id2}`).winnerUid, 'userA', 'receiver bỏ dở thua (20 câu sai)');
   eq(db._store.get(`battle_challenges/${id2}`).hpReceiver, 0, 'receiver mất 20x5 = 0 máu');
-  eq(db._store.get(`battle_challenges/${id2}`).tuViAward.amount, 10, 'sweep chốt: người thắng +10 tu vi');
-  eq(db._store.get('battle_players/userA').tuViTotal, 10, 'sweep cộng tu vi cho người mở');
+  eq(db._store.get(`battle_challenges/${id2}`).tuViAward.amount, 0, 'mục 3: sweep bỏ dở, người thua đúng 0 câu -> người thắng +0');
+  eq(db._store.get(`battle_challenges/${id2}`).tuViAward.blockedReason, 'loserTooFewCorrect', 'mục 3: lý do chặn loserTooFewCorrect');
+  eq(db._store.get('battle_players/userA').tuViTotal, 0, 'mục 3: sweep không cộng tu vi khi người thua đúng <5');
   eq(db._store.get('battle_players/userA').wins, 1, 'sweep cập nhật wins người mở');
   eq(db._store.get('battle_players/userB').tuViTotal, 10, 'người bỏ dở thua +0, tổng giữ nguyên');
   eq(db._store.get('battle_players/userB').losses, 1, 'sweep cập nhật losses người bỏ dở');
   // Sweep chạy lại không chốt/cộng hai lần.
   const sweepAgain = await H.sweep();
   eq(sweepAgain.finalized, 0, 'sweep lại không chốt trùng');
-  eq(db._store.get('battle_players/userA').tuViTotal, 10, 'sweep lại không cộng hai lần');
+  eq(db._store.get('battle_players/userA').tuViTotal, 0, 'sweep lại không cộng hai lần');
 
   // Kèo 3: draft bỏ dở quá 48h -> sweep expired.
   const { id: id3 } = await H.createChallenge(call(asA, { level: 'N3', mode: 'vocab', char: 'samurai' }));
@@ -428,16 +437,21 @@ async function integration() {
 }
 
 // ------------------------------------------------- tu vi PvP: hòa/trần/cặp
-function makeBattle(db, getNow) {
+function makeBattle(db, getNow, opts = {}) {
   return createBattlePvp({
     HttpsError: FakeHttpsError,
-    onCall: (opts, fn) => fn,
-    onSchedule: (opts, fn) => fn,
+    onCall: (opts2, fn) => fn,
+    onSchedule: (opts2, fn) => fn,
     functionsV1: null,
     db,
     fetchImpl: fakeFetch,
     now: getNow,
+    getAccountCreatedAt: opts.getAccountCreatedAt
+      || (async () => getNow() - 30 * 86400000),
   })._handlers;
+}
+function seedHighConfig(db) {
+  db._store.set('battle_config/config', { dailyTurnLimitPerUser: 1000, dailyChallengeLimitGlobal: 1000 });
 }
 const authOf = (uid, name) => ({
   auth: { uid, token: { name, firebase: { sign_in_provider: 'google.com' } } },
@@ -448,6 +462,7 @@ async function tuViIntegration() {
   const db = makeFakeDb();
   let now = Date.UTC(2026, 11, 11, 5, 0, 0); // 12:00 giờ VN
   const H = makeBattle(db, () => now);
+  seedHighConfig(db);
   const call = (who, data) => ({ ...who, data });
   const A = authOf('pvpA', 'An');
   const B = authOf('pvpB', 'Bình');
@@ -483,8 +498,9 @@ async function tuViIntegration() {
   }
 
   // Snapshot: đặt sẵn tu vi rồi tạo/nhận kèo, cảnh giới tính theo bảng mới.
+  await H.setNickname(call(B, { nickname: 'Bình PvP' }));
   db._store.set('battle_players/pvpA', {
-    displayName: 'An', tuViTotal: 180, tuViToday: 0, dayKey: _pure.dayKeyVN(now),
+    nickname: 'An PvP', nicknameKey: 'an pvp', accountCreatedAt: now - 30 * 86400000, tuViTotal: 180, tuViToday: 0, dayKey: _pure.dayKeyVN(now),
     tuViWeek: 0, weekKey: _pure.weekKeyVN(now), wins: 0, draws: 0, losses: 0, updatedAt: now,
   });
   const snapMatch = await playMatch(A, B, 'draw');
@@ -533,7 +549,7 @@ async function tuViIntegration() {
 
   // Trần 500/ngày: C thắng A nhưng hôm nay đã nhận 500 -> capped, amount 0.
   db._store.set('battle_players/pvpC', {
-    displayName: 'Chi', tuViTotal: 500, tuViToday: 500, dayKey: _pure.dayKeyVN(now),
+    nickname: 'Chi PvP', nicknameKey: 'chi pvp', accountCreatedAt: now - 30 * 86400000, tuViTotal: 500, tuViToday: 500, dayKey: _pure.dayKeyVN(now),
     tuViWeek: 500, weekKey: _pure.weekKeyVN(now), wins: 50, draws: 0, losses: 0, updatedAt: now,
   });
   const cappedMatch = await playMatch(A, C, 'win');
@@ -550,6 +566,7 @@ async function machineIntegration() {
   const db = makeFakeDb();
   let now = Date.UTC(2026, 11, 11, 5, 0, 0);
   const H = makeBattle(db, () => now);
+  seedHighConfig(db);
   const call = (who, data) => ({ ...who, data });
   const A = authOf('macA', 'An');
   const B = authOf('macB', 'Bình');
@@ -559,6 +576,8 @@ async function machineIntegration() {
   const wrongAnswers = (qs, n = 10, ms = 1000) =>
     qs.slice(0, n).map((q) => ({ choice: (q.correctIndex + 1) % 4, claimedMs: ms }));
 
+  await H.setNickname(call(A, { nickname: 'An Máy' }));
+  await H.setNickname(call(B, { nickname: 'Bình Máy' }));
   // Start: 40 câu kèm correctIndex, hồ sơ + cảnh giới trả về.
   const start = await H.machineStart(call(A, { level: 'N5', mode: 'grammar' }));
   ok(start.sessionId, 'machineStart trả sessionId');
@@ -689,12 +708,14 @@ async function leaderboardIntegration() {
     db,
     fetchImpl: fakeFetch,
     now: () => now,
+    getAccountCreatedAt: async () => now - 30 * 86400000,
   });
   const H = battle._handlers;
   const wk = _pure.weekKeyVN(now);
   eq(wk, '2026-12-07', 'tuần hiện tại bắt đầu Thứ Hai 2026-12-07 (giờ VN)');
   const seed = (uid, name, total, week, weekKey) => db._store.set(`battle_players/${uid}`, {
-    displayName: name, tuViTotal: total, tuViWeek: week, weekKey,
+    nickname: name, nicknameKey: name.toLowerCase(), accountCreatedAt: now - 30 * 86400000,
+    tuViTotal: total, tuViWeek: week, weekKey,
     tuViToday: 0, dayKey: _pure.dayKeyVN(now), wins: total / 10, draws: 0, losses: 0, updatedAt: now,
   });
   // 55 người trên mình + mình + 1 người tuần cũ (tuViWeek cao nhưng weekKey cũ).
@@ -760,7 +781,202 @@ async function leaderboardIntegration() {
   ok(!afterDel.items.some((it) => it.name === 'Mình'), 'xóa tài khoản/dữ liệu thì biến khỏi bảng xếp hạng');
 }
 
+// ------------------------------------------------- mục 1+2+3 (2026-12-13)
+async function limitsNicknameAntiFarmIntegration() {
+  console.log('[integration] mục 1 giới hạn lượt + config / mục 2 biệt danh / mục 3 chống cày');
+  // Pure: config + nickname validation.
+  eq(_pure.normalizeBattleConfig(null).dailyTurnLimitPerUser, 3, 'config mặc định 3 lượt/người/ngày');
+  eq(_pure.normalizeBattleConfig(null).dailyChallengeLimitGlobal, 60, 'config mặc định 60 kèo/ngày toàn hệ thống');
+  eq(_pure.normalizeBattleConfig({ dailyTurnLimitPerUser: 0 }).dailyTurnLimitPerUser, 0, 'config 0 = khóa hẳn');
+  eq(_pure.normalizeBattleConfig({ dailyTurnLimitPerUser: 'x' }).dailyTurnLimitPerUser, 3, 'config hỏng -> mặc định');
+  eq(_pure.validateNickname('ab').ok, false, 'biệt danh 2 ký tự bị chặn');
+  eq(_pure.validateNickname('a'.repeat(17)).ok, false, 'biệt danh 17 ký tự bị chặn');
+  eq(_pure.validateNickname('Kiếm Sĩ 01').ok, true, 'biệt danh hợp lệ qua');
+  eq(_pure.validateNickname('c.ặ.c').ok, false, 'từ tục có dấu ngăn cách bị chặn');
+  eq(_pure.validateNickname('Địt Mẹ').ok, false, 'từ tục bị chặn');
+  eq(_pure.validateNickname('Khách').ok, false, 'tên dành riêng Khách bị chặn');
+  eq(_pure.validateNickname('Admin').ok, false, 'tên dành riêng Admin bị chặn');
+  eq(_pure.nicknameKeyOf('Kiếm Sĩ'), _pure.nicknameKeyOf('kiem si'), 'khóa duy nhất bỏ dấu');
+
+  const db = makeFakeDb();
+  let now = Date.UTC(2026, 11, 13, 5, 0, 0); // 12:00 VN 2026-12-13
+  const ages = { young: now - 86400000, old1: now - 30 * 86400000, old2: now - 30 * 86400000, old3: now - 30 * 86400000 };
+  const H = makeBattle(db, () => now, { getAccountCreatedAt: async (uid) => ages[uid] ?? (now - 30 * 86400000) });
+  const call = (who, data) => ({ ...who, data });
+  const Y = authOf('young', 'Tên Google Trẻ');
+  const O1 = authOf('old1', 'Tên Google Một');
+  const O2 = authOf('old2', 'Tên Google Hai');
+  const O3 = authOf('old3', 'Tên Google Ba');
+
+  // Mục 2: chưa đặt biệt danh -> mở/nhận/đấu máy tính điểm đều bị chặn.
+  await assert.rejects(H.createChallenge(call(O1, { level: 'N5', mode: 'grammar', char: 'ninja' })),
+    (e) => /biệt danh/i.test(e.message));
+  ok(true, 'chưa đặt biệt danh: mở kèo bị chặn');
+  await assert.rejects(H.machineStart(call(O1, { level: 'N5', mode: 'grammar' })),
+    (e) => /biệt danh/i.test(e.message));
+  ok(true, 'chưa đặt biệt danh: đấu máy tính điểm bị chặn');
+  const prof0 = await H.getProfile(call(O1, {}));
+  eq(prof0.needsNickname, true, 'profile báo needsNickname');
+  eq(prof0.turnsUsedToday, 0, 'profile lượt hôm nay 0');
+  eq(prof0.config.dailyTurnLimitPerUser, 3, 'profile config mặc định 3');
+
+  await H.setNickname(call(O1, { nickname: 'Kiếm Sĩ' }));
+  await assert.rejects(H.setNickname(call(O2, { nickname: 'kiem si' })),
+    (e) => e.code === 'already-exists');
+  ok(true, 'biệt danh trùng (khác dấu) bị chặn');
+  await assert.rejects(H.setNickname(call(O2, { nickname: 'ab' })),
+    (e) => e.code === 'invalid-argument');
+  ok(true, 'biệt danh quá ngắn bị chặn ở server');
+  await assert.rejects(H.setNickname(call(O2, { nickname: 'cặc' })),
+    (e) => e.code === 'invalid-argument');
+  ok(true, 'biệt danh tục bị chặn ở server');
+  await H.setNickname(call(O2, { nickname: 'Ninja Hai' }));
+  await H.setNickname(call(O3, { nickname: 'Pháp Sư Ba' }));
+  await H.setNickname(call(Y, { nickname: 'Trẻ Tuổi' }));
+  // Đổi trong 30 ngày bị chặn.
+  await assert.rejects(H.setNickname(call(O1, { nickname: 'Tên Mới' })),
+    (e) => /30 ngày/.test(e.message));
+  ok(true, 'đổi biệt danh trong 30 ngày bị chặn');
+
+  // Helper chơi trọn trận: opener đúng nO câu, receiver đúng nR câu nhanh hơn.
+  async function play(opener, receiver, nO, nR) {
+    const { id } = await H.createChallenge(call(opener, { level: 'N5', mode: 'grammar', char: 'ninja' }));
+    const priv = () => db._store.get(`battle_private/${id}`);
+    for (let i = 0; i < 20; i++) {
+      await H.nextQuestion(call(opener, { id }));
+      now += 1000;
+      const ci = priv().questions[i].correctIndex;
+      await H.submitAnswer(call(opener, { id, qIndex: i, choice: i < nO ? ci : (ci + 1) % 4, claimedMs: 1000 }));
+      now += 100;
+    }
+    await H.claimChallenge(call(receiver, { id, char: 'mage' }));
+    let last = null;
+    for (let i = 0; i < 20; i++) {
+      await H.nextQuestion(call(receiver, { id }));
+      const ci = priv().questions[i].correctIndex;
+      now += 500;
+      last = await H.submitAnswer(call(receiver, { id, qIndex: i, choice: i < nR ? ci : (ci + 1) % 4, claimedMs: 500 }));
+      now += 100;
+    }
+    return { id, last };
+  }
+
+  // Mục 3a: tài khoản trẻ (<3 ngày) thắng, người thua đúng >=5 -> vẫn +0.
+  const youngWin = await play(O1, Y, 10, 20);
+  eq(youngWin.last.tuViAward.winnerUid, 'young', 'tài khoản trẻ thắng trận');
+  eq(youngWin.last.tuViAward.amount, 0, 'mục 3: tài khoản <3 ngày thắng không cộng tu vi');
+  eq(youngWin.last.tuViAward.blockedReason, 'accountTooYoung', 'lý do accountTooYoung');
+  eq(db._store.get('battle_players/young').tuViTotal, 0, 'tổng tu vi tài khoản trẻ giữ 0');
+  eq(db._store.get('battle_players/young').wins, 1, 'vẫn ghi trận thắng');
+
+  // Mục 3b: người thua đúng <5 -> người thắng (tài khoản cũ) +0.
+  const fewWin = await play(O2, O1, 4, 20);
+  eq(fewWin.last.tuViAward.amount, 0, 'mục 3: người thua đúng 4 câu -> người thắng +0');
+  eq(fewWin.last.tuViAward.blockedReason, 'loserTooFewCorrect', 'lý do loserTooFewCorrect');
+  eq(fewWin.last.tuViAward.loserRight, 4, 'loserRight=4');
+
+  // Đối chứng: người thua đúng >=5 + tài khoản cũ -> +10.
+  const okWin = await play(O2, O3, 10, 20);
+  eq(okWin.last.tuViAward.amount, 10, 'đối chứng: thua đúng 10 + tài khoản cũ -> +10');
+  eq(okWin.last.tuViAward.blockedReason, null, 'không bị chặn');
+
+  // Mục 1: lượt hôm nay — O1: mở 1 + nhận 1 = 2; O2: mở 2; O3: nhận 1; Y: nhận 1.
+  eq((await H.getProfile(call(O1, {}))).turnsUsedToday, 2, 'mục 1: mở+nhận tính chung (O1=2)');
+  eq((await H.getProfile(call(O2, {}))).turnsUsedToday, 2, 'mục 1: O2 mở 2 kèo = 2 lượt');
+  // O1 mở thêm 1 (lượt 3) rồi mở nữa bị chặn; nhận kèo cũng bị chặn.
+  const extra = await H.createChallenge(call(O1, { level: 'N5', mode: 'grammar', char: 'ninja' }));
+  ok(extra.id, 'lượt thứ 3 mở được');
+  eq(extra.turnsUsedToday, 3, 'create trả turnsUsedToday=3');
+  await assert.rejects(H.createChallenge(call(O1, { level: 'N5', mode: 'grammar', char: 'ninja' })),
+    (e) => e.code === 'resource-exhausted' && /hết 3 lượt/.test(e.message));
+  ok(true, 'mục 1: vượt 3 lượt/ngày mở kèo bị chặn');
+  // Kèo của O2 đang open để O1 thử nhận (O2 mở, chơi xong).
+  const { id: openId } = await H.createChallenge(call(O2, { level: 'N5', mode: 'grammar', char: 'ninja' }));
+  for (let i = 0; i < 20; i++) {
+    await H.nextQuestion(call(O2, { id: openId }));
+    now += 1000;
+    const ci = db._store.get(`battle_private/${openId}`).questions[i].correctIndex;
+    await H.submitAnswer(call(O2, { id: openId, qIndex: i, choice: ci, claimedMs: 1000 }));
+    now += 100;
+  }
+  await assert.rejects(H.claimChallenge(call(O1, { id: openId, char: 'mage' })),
+    (e) => e.code === 'resource-exhausted');
+  ok(true, 'mục 1: hết lượt thì nhận kèo cũng bị chặn');
+  // Bảng kèo chỉ hiện biệt danh.
+  const list = await H.listChallenges(call(O3, {}));
+  const item = list.items.find((x) => x.id === openId);
+  eq(item.openerName, 'Ninja Hai', 'bảng kèo hiện biệt danh người mở');
+  ok(!JSON.stringify(list).includes('Tên Google'), 'bảng kèo không lộ tên Google');
+
+  // Config đổi không deploy: nâng giới hạn cá nhân lên 4 -> O1 mở được ngay.
+  db._store.set('battle_config/config', { dailyTurnLimitPerUser: 4, dailyChallengeLimitGlobal: 60 });
+  const extra2 = await H.createChallenge(call(O1, { level: 'N5', mode: 'grammar', char: 'ninja' }));
+  ok(extra2.id, 'đổi config lên 4 lượt: mở thêm được ngay không deploy');
+  // Công tắc tổng: đặt global = số kèo hôm nay -> kèo mới bị chặn.
+  const prof = await H.getProfile(call(O3, {}));
+  db._store.set('battle_config/config', { dailyTurnLimitPerUser: 4, dailyChallengeLimitGlobal: prof.challengesTodayGlobal });
+  await assert.rejects(H.createChallenge(call(O3, { level: 'N5', mode: 'grammar', char: 'ninja' })),
+    (e) => e.code === 'resource-exhausted' && /đủ số kèo/.test(e.message));
+  ok(true, 'mục 1: công tắc tổng chặn kèo mới khi đủ 60 (config)');
+  db._store.set('battle_config/config', { dailyTurnLimitPerUser: 3, dailyChallengeLimitGlobal: 60 });
+
+  // Hoàn lượt khi hệ thống hủy: O3 nhận kèo openId, rồi O2 xóa dữ liệu ->
+  // kèo claimed bị hủy, O3 được hoàn lượt nhận, O2 hoàn lượt mở + suất tổng.
+  const o3Before = (await H.getProfile(call(O3, {}))).turnsUsedToday;
+  const globalBefore = (await H.getProfile(call(O3, {}))).challengesTodayGlobal;
+  await H.claimChallenge(call(O3, { id: openId, char: 'mage' }));
+  eq((await H.getProfile(call(O3, {}))).turnsUsedToday, o3Before + 1, 'nhận kèo trừ 1 lượt');
+  await H.deleteMyData(call(O2, {}));
+  eq(db._store.get(`battle_challenges/${openId}`).status, 'expired', 'đối thủ xóa tài khoản -> kèo hủy');
+  eq((await H.getProfile(call(O3, {}))).turnsUsedToday, o3Before, 'mục 1: hệ thống hủy kèo -> hoàn lượt người nhận');
+  eq((await H.getProfile(call(O3, {}))).challengesTodayGlobal, globalBefore - 1, 'mục 1: hoàn suất toàn hệ thống');
+  // Biệt danh của O2 được giải phóng.
+  const reuse = await H.setNickname(call(authOf('newbie', 'X'), { nickname: 'Ninja Hai' }));
+  eq(reuse.nickname, 'Ninja Hai', 'xóa tài khoản giải phóng biệt danh');
+
+  // Snapshot cũ chứa tên Google không lộ qua list/get/leaderboard.
+  db._store.set('battle_players/legacy', {
+    displayName: 'Tên Google Cũ', tuViTotal: 100, tuViWeek: 100,
+    weekKey: _pure.weekKeyVN(now), tuViToday: 0, dayKey: _pure.dayKeyVN(now),
+    wins: 10, draws: 0, losses: 0, updatedAt: now,
+  });
+  db._store.set('battle_challenges/legacyOpen', {
+    status: 'open', level: 'N5', mode: 'grammar', openerUid: 'legacy',
+    openerName: 'Tên Google Cũ', openerTuVi: 100, openerRealm: 'Luyện Khí tầng 6',
+    openerChar: 'ninja', createdAt: now, openAt: now, expiresAt: now + 3600000,
+    claimedByUid: null, receiverName: null, hpOpener: 100, hpReceiver: 100,
+  });
+  const list2 = await H.listChallenges(call(O3, {}));
+  const legacyItem = list2.items.find((x) => x.id === 'legacyOpen');
+  eq(legacyItem.openerName, 'Người chơi', 'snapshot cũ chưa có biệt danh -> Người chơi');
+  ok(!JSON.stringify(list2).includes('Tên Google Cũ'), 'list không lộ tên Google cũ');
+  const lb = await H.leaderboard(call(O3, { scope: 'total' }));
+  ok(!JSON.stringify(lb).includes('Tên Google'), 'leaderboard không lộ tên Google');
+  ok(lb.items.some((x) => x.name === 'Người chơi'), 'leaderboard người chưa đặt biệt danh hiện Người chơi');
+
+  // Đổi biệt danh sau 30 ngày được; tên cũ giải phóng.
+  now += 31 * 86400000;
+  const renamed = await H.setNickname(call(O1, { nickname: 'Kiếm Thánh' }));
+  eq(renamed.nickname, 'Kiếm Thánh', 'sau 30 ngày đổi biệt danh được');
+  const reuse2 = await H.setNickname(call(authOf('newbie2', 'Y'), { nickname: 'Kiếm Sĩ' }));
+  eq(reuse2.nickname, 'Kiếm Sĩ', 'đổi tên giải phóng biệt danh cũ');
+
+  // Đấu máy giữ nguyên: tài khoản trẻ thắng đấu máy vẫn +10.
+  const start = await H.machineStart(call(Y, { level: 'N5', mode: 'grammar' }));
+  now += 10000;
+  const answers = [];
+  let combo = 0; let hpE = 100;
+  for (const q of start.questions) {
+    combo += 1; hpE -= _pure.machineDamage(combo);
+    answers.push({ choice: q.correctIndex, claimedMs: 1000 });
+    if (hpE <= 0) break;
+  }
+  const sub = await H.machineSubmit(call(Y, { sessionId: start.sessionId, answers }));
+  eq(sub.tuViAward.amount, 10, 'đấu máy giữ nguyên: tài khoản trẻ thắng vẫn +10');
+}
+
 integration()
+  .then(limitsNicknameAntiFarmIntegration)
   .then(tuViIntegration)
   .then(machineIntegration)
   .then(leaderboardIntegration)
