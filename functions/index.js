@@ -568,7 +568,13 @@ async function activateTkOrder(db, { code, amount, ref, date, extra }) {
     if (order.industry === 'tp') {
       tx.update(userRef, { premiumFood: true, premiumFoodUntil: null });
     } else {
-      tx.update(userRef, { isPremium: true, premiumUntil: null });
+      // PREMIUM THEO NHÓM (2026-12-09): gắn vào nhóm hiện tại của học viên
+      // (nếu thuộc 1/2/3 và hồ sơ chưa có premiumGroup).
+      const grant = { isPremium: true, premiumUntil: null };
+      const ud0 = userSnap.data() || {};
+      const cg0 = ud0.group ? String(ud0.group) : null;
+      if (!ud0.premiumGroup && cg0 && ['1', '2', '3'].includes(cg0)) grant.premiumGroup = cg0;
+      tx.update(userRef, grant);
     }
 
     return { outcome: 'activated', uid: order.uid, plan: order.package };
@@ -2419,6 +2425,12 @@ exports.onAdminChatMessage = onDocumentCreated(
 // ---------------------------------------------------------------------------
 const TK_IAP_BUNDLE_ID = 'com.donghung.tokuteikensetsu';
 const TK_IAP_PRODUCT_ID = 'com.donghung.tokuteikensetsu.premium.lifetime';
+// Sản phẩm Premium theo ngành (2026-12-08): ngành suy ra từ productId
+// trong payload Apple ĐÃ KIỂM CHỨNG — không tin industry client gửi lên.
+const TK_IAP_PRODUCTS = {
+  'com.donghung.tokuteikensetsu.premium.lifetime': 'xd',
+  'com.donghung.tokuteikensetsu.premium.food.lifetime': 'tp',
+};
 const TK_IAP_APP_APPLE_ID = 6838739442;
 const TK_ASC_KEY_ID = '79GG7FGR7A';
 const TK_ASC_ISSUER_ID = '730f5dca-fe12-49ac-b23c-d2da32c3dbf3';
@@ -2547,10 +2559,9 @@ exports.verifyApplePurchase = onCall(
     const uid = request.auth.uid;
     const data = request.data || {};
     const transactionId = String(data.transactionId || '');
-    // PREMIUM THEO NGÀNH (2026-12-06): client gửi industry 'tp' | 'xd'
-    // (thiếu = 'xd' — bản app hiện tại chỉ có ngành Xây dựng). Một giao dịch
-    // Apple chỉ cấp Premium cho ĐÚNG một ngành.
-    const industry = data.industry === 'tp' ? 'tp' : 'xd';
+    // PREMIUM THEO NGÀNH: ngành được suy ra ở bước 2 từ productId của
+    // payload đã kiểm chứng (TK_IAP_PRODUCTS) — tham số industry client gửi
+    // (bản app cũ) chỉ còn tính tham khảo, KHÔNG quyết định ngành được cấp.
     if (!/^\d{5,}$/.test(transactionId)) {
       throw new HttpsError('invalid-argument', 'Thiếu mã giao dịch (transactionId).');
     }
@@ -2571,11 +2582,13 @@ exports.verifyApplePurchase = onCall(
       );
     }
 
-    // 2) Validate the payload against the Tokutei product.
+    // 2) Validate the payload against the Tokutei products; the verified
+    // productId decides which industry this transaction grants.
+    const industry = payload ? TK_IAP_PRODUCTS[payload.productId] : undefined;
     if (
       !payload ||
       payload.bundleId !== TK_IAP_BUNDLE_ID ||
-      payload.productId !== TK_IAP_PRODUCT_ID ||
+      !industry ||
       String(payload.transactionId) !== transactionId ||
       payload.revocationDate
     ) {
@@ -2595,7 +2608,6 @@ exports.verifyApplePurchase = onCall(
         if (txnSnap.exists) {
           const prev = txnSnap.data() || {};
           if (prev.uid !== uid) return { ok: false, wrongAccount: true };
-          if (prev.industry && prev.industry !== industry) return { ok: false, wrongIndustry: true };
           return { ok: true, replay: true };
         }
         if (!userSnap.exists) {
@@ -2604,7 +2616,13 @@ exports.verifyApplePurchase = onCall(
         if (industry === 'tp') {
           tx.set(userRef, { premiumFood: true, premiumFoodUntil: null }, { merge: true });
         } else {
-          tx.set(userRef, { isPremium: true, premiumUntil: null }, { merge: true });
+          // PREMIUM THEO NHÓM (2026-12-09): gắn vào nhóm hiện tại của học
+          // viên (nếu thuộc 1/2/3 và hồ sơ chưa có premiumGroup).
+          const ud = userSnap.data() || {};
+          const grant = { isPremium: true, premiumUntil: null };
+          const cg = ud.group ? String(ud.group) : null;
+          if (!ud.premiumGroup && cg && ['1', '2', '3'].includes(cg)) grant.premiumGroup = cg;
+          tx.set(userRef, grant, { merge: true });
         }
         tx.set(txnRef, {
           uid,
@@ -2706,3 +2724,24 @@ module.exports._adminChat = {
     _adminChatHits.clear();
   },
 };
+
+// ---------------------------------------------------------------------------
+// Thách đấu PvP /battle — ĐỢT 1 backend (2026-12-11).
+// Logic nằm ở src/battle-pvp.js; ở đây chỉ gắn exports, không sửa hàm cũ.
+// Chưa cộng tu vi / chưa bảng xếp hạng (đợt 2). Rules battle_* do luồng
+// khác lo (battle_private phải deny-all phía client trước khi deploy).
+// ---------------------------------------------------------------------------
+const battlePvp = require('./src/battle-pvp').functions;
+exports.battleCreateChallenge = battlePvp.battleCreateChallenge;
+exports.battleNextQuestion = battlePvp.battleNextQuestion;
+exports.battleSubmitAnswer = battlePvp.battleSubmitAnswer;
+exports.battleListChallenges = battlePvp.battleListChallenges;
+exports.battleClaimChallenge = battlePvp.battleClaimChallenge;
+exports.battleGetChallenge = battlePvp.battleGetChallenge;
+exports.battleMachineStart = battlePvp.battleMachineStart;
+exports.battleMachineExtend = battlePvp.battleMachineExtend;
+exports.battleMachineSubmit = battlePvp.battleMachineSubmit;
+exports.battleLeaderboard = battlePvp.battleLeaderboard;
+exports.battleDeleteMyData = battlePvp.battleDeleteMyData;
+exports.battleSweepChallenges = battlePvp.battleSweepChallenges;
+if (battlePvp.battleOnUserDeleted) exports.battleOnUserDeleted = battlePvp.battleOnUserDeleted;
